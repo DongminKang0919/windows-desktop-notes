@@ -60,6 +60,101 @@ internal static class NoteListTests
         SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
         try
         {
+            check("본문 검색: 여러 줄·보관함·휴지통·일치 없음·검색 전후 파일 보존", () =>
+            {
+                using var f = new Fixture(); var before = Fingerprint(f.Root);
+                var all = f.Workspace.Items.Concat(f.Workspace.ArchiveItems).Concat(f.Workspace.TrashItems).Select(item => item.Id).ToArray();
+                var result = Wait(f.Workspace.SearchBodyAsync(all, "  둘째 줄  ", CancellationToken.None));
+                Require(result.Matches.SetEquals(new[] { f.First }) && result.Unreadable == 0);
+                Require(Wait(f.Workspace.SearchBodyAsync(all, "이번 달", CancellationToken.None)).Matches.SetEquals(new[] { f.Archive }));
+                Require(Wait(f.Workspace.SearchBodyAsync(all, "버린 메모", CancellationToken.None)).Matches.SetEquals(new[] { f.Trash }));
+                Require(Wait(f.Workspace.SearchBodyAsync(all, "없는 단어", CancellationToken.None)).Matches.Count == 0);
+                Require(before.SequenceEqual(Fingerprint(f.Root)) && f.Surfaces.Count == 0);
+            });
+            check("본문 검색: 잠금·손상 분리, 이전 백업 안내와 취소 시 파일 보존", () =>
+            {
+                using var f = new Fixture();
+                var first = new FileNoteRepository(f.Root, f.First);
+                var second = new FileNoteRepository(f.Root, f.Second);
+                File.Copy(second.PrimaryPath, second.BackupPath);
+                File.WriteAllText(second.PrimaryPath, "damaged");
+                var before = Fingerprint(f.Root);
+                using (var locked = new FileStream(first.PrimaryPath, FileMode.Open, FileAccess.Read, FileShare.None))
+                {
+                    var result = Wait(f.Workspace.SearchBodyAsync(new[] { f.First, f.Second }, "없는 단어", CancellationToken.None));
+                    Require(result.Unreadable == 1 && result.Backups == 1);
+                    result = Wait(f.Workspace.SearchBodyAsync(new[] { f.First, f.Second }, "다른 메모", CancellationToken.None));
+                    Require(result.Unreadable == 1 && result.Matches.SetEquals(new[] { f.Second }));
+                }
+                Require(before.SequenceEqual(Fingerprint(f.Root)));
+                File.Delete(second.BackupPath);
+                Require(Wait(f.Workspace.SearchBodyAsync(new[] { f.Second }, "없는 단어", CancellationToken.None)).Unreadable == 1);
+                using var cancellation = new CancellationTokenSource(); cancellation.Cancel();
+                try { Wait(f.Workspace.SearchBodyAsync(new[] { f.First }, "산책", cancellation.Token)); throw new InvalidOperationException("취소되지 않았습니다."); }
+                catch (OperationCanceledException) { }
+                Require(File.ReadAllText(second.PrimaryPath) == "damaged" && f.Surfaces.Count == 0);
+            });
+            check("본문 검색 UI: 제목 기본값·최신 미저장 본문·필터·탭·검색어 교체", () =>
+            {
+                using var f = new Fixture(); Require(Wait(f.Workspace.ShowAsync(f.First)));
+                var view = f.Surfaces.Single().View;
+                view.SetCustomTitle("고정 제목");
+                view.TextEditor.SelectAll(); view.InsertPlainText("첫 줄\n아직 저장하지 않은 UNIQUE 본문");
+                var window = new NoteListWindow(f.Workspace);
+                try
+                {
+                    var search = Visuals((Grid)window.Content).OfType<TextBox>().Single();
+                    var scope = Visuals((Grid)window.Content).OfType<CheckBox>().Single();
+                    var filter = Visuals((Grid)window.Content).OfType<ComboBox>().Single();
+                    search.Text = "unique"; Require(List(window).Items.Count == 0);
+                    scope.IsChecked = true; Wait(Until(() => !window.BodySearchPending));
+                    Require(List(window).Items.OfType<NoteListItem>().Single().Id == f.First);
+                    view.TextEditor.SelectAll(); view.InsertPlainText("첫 줄\n바뀐 본문 NEEDLE");
+                    Wait(Until(() => !window.BodySearchPending)); Require(List(window).Items.Count == 0);
+                    search.Text = "바뀐"; search.Text = "needle";
+                    Wait(Until(() => !window.BodySearchPending)); Require(List(window).Items.Count == 1);
+                    filter.SelectedIndex = 2; Wait(Until(() => !window.BodySearchPending)); Require(List(window).Items.Count == 0);
+                    filter.SelectedIndex = 0; window.Navigate(NoteListWindow.Section.Archive); search.Text = "이번 달";
+                    Wait(Until(() => !window.BodySearchPending)); Require(List(window).Items.OfType<NoteListItem>().Single().Id == f.Archive);
+                    SaveManagerPreview(window, "manager-body-search-150.png");
+                    search.Text = "버린"; window.Navigate(NoteListWindow.Section.Trash);
+                    Wait(Until(() => !window.BodySearchPending)); Require(List(window).Items.OfType<NoteListItem>().Single().Id == f.Trash);
+                    scope.IsChecked = false; Require(List(window).Items.Count == 0);
+                    search.Clear(); Require(List(window).Items.Count == 1);
+                }
+                finally { window.Close(); }
+            });
+            check("본문 검색 UI: 빠른 재입력·검색 중 닫기 후 참조 회수", () =>
+            {
+                using var f = new Fixture(); var before = Fingerprint(f.Root);
+                var reference = CloseWhileSearching(f.Workspace);
+                Wait(Task.Delay(400)); GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
+                Require(!reference.IsAlive && before.SequenceEqual(Fingerprint(f.Root)) && f.Surfaces.Count == 0);
+            });
+            check("본문 검색 UI: 확인 실패 안내와 잠금 해제 후 재검색", () =>
+            {
+                using var f = new Fixture(); var before = Fingerprint(f.Root);
+                var window = new NoteListWindow(f.Workspace);
+                try
+                {
+                    var search = Visuals((Grid)window.Content).OfType<TextBox>().Single();
+                    var scope = Visuals((Grid)window.Content).OfType<CheckBox>().Single();
+                    using (var locked = new FileStream(new FileNoteRepository(f.Root, f.First).PrimaryPath, FileMode.Open, FileAccess.Read, FileShare.None))
+                    {
+                        search.Text = "둘째 줄"; scope.IsChecked = true;
+                        Wait(Until(() => !window.BodySearchPending));
+                        Require(List(window).Items.Count == 0 && Visuals((Grid)window.Content).OfType<TextBlock>()
+                            .Any(text => text.Text.Contains("본문 확인 실패 1개")));
+                        SaveManagerPreview(window, "manager-body-search-unavailable-150.png");
+                    }
+                    scope.IsChecked = false; scope.IsChecked = true;
+                    Wait(Until(() => !window.BodySearchPending));
+                    Require(List(window).Items.OfType<NoteListItem>().Single().Id == f.First);
+                    Require(!Visuals((Grid)window.Content).OfType<TextBlock>().Any(text => text.Text.Contains("본문 확인 실패")));
+                    Require(before.SequenceEqual(Fingerprint(f.Root)));
+                }
+                finally { window.Close(); }
+            });
             check("사용자 백업: 기존 메모 보존·상태 복원·중복과 잘린 백업 차단", () =>
             {
                 using var f = new Fixture();
@@ -396,6 +491,18 @@ internal static class NoteListTests
     }
     private static TextBlock Feedback(Window window) => Visuals((Grid)window.Content).OfType<TextBlock>()
         .Single(text => AutomationProperties.GetAutomationId(text) == "NoteListFeedback");
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference CloseWhileSearching(NoteWorkspace workspace)
+    {
+        var window = new NoteListWindow(workspace);
+        var search = Visuals((Grid)window.Content).OfType<TextBox>().Single();
+        Visuals((Grid)window.Content).OfType<CheckBox>().Single().IsChecked = true;
+        search.Text = "둘째";
+        // Let the debounce finish and queue a disk read before closing.
+        Wait(Task.Delay(255));
+        search.Text = "다른"; search.Text = "이번";
+        window.Close(); return new(window);
+    }
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static WeakReference ClosedWindow(NoteWorkspace workspace)
     {
