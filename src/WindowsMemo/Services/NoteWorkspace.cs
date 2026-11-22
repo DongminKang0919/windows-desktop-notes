@@ -1,3 +1,4 @@
+using System.Windows.Documents;
 using System.Windows.Threading;
 using WindowsMemo.Infrastructure;
 using WindowsMemo.Models;
@@ -48,6 +49,7 @@ internal sealed class NoteWorkspace : IDisposable
     public bool IsBusy => _busy || _disposed;
     internal TemporaryFileResult TemporaryFiles { get; private set; } = new(0, 0, 0, 0, false);
     public event EventHandler? Changed;
+    internal event EventHandler? NoteBodyChanged;
     public event EventHandler? ListRequested;
     public event EventHandler? ArchiveListRequested;
     public event EventHandler? TrashListRequested;
@@ -69,6 +71,36 @@ internal sealed class NoteWorkspace : IDisposable
     public bool CanUndoArchive => _lastArchived is { } id && _entries.TryGetValue(id, out var entry) && entry.Archived;
     private IReadOnlyList<NoteListItem> List(bool trashed, bool archived = false) => _entries.Where(pair => pair.Value.Trashed == trashed && pair.Value.Archived == archived)
         .Select(pair => new NoteListItem(pair.Key, pair.Value.Hidden, pair.Value.Error, pair.Value.Trashed, pair.Value.Archived, pair.Value.Title)).ToArray();
+
+    internal async Task<bool?> MatchBodyAsync(Guid id, string query, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!_entries.TryGetValue(id, out var entry)) return null;
+        bool Matches(FlowDocument document) =>
+            new TextRange(document.ContentStart, document.ContentEnd).Text
+                .Contains(query, StringComparison.CurrentCultureIgnoreCase);
+
+        if (entry.Session is { } session)
+        {
+            return await _dispatcher.InvokeAsync(() =>
+                ReferenceEquals(entry.Session, session) && Matches(session.View.TextEditor.Document),
+                DispatcherPriority.Background, cancellationToken);
+        }
+
+        try
+        {
+            return await Task.Run(() =>
+            {
+                bool matched = false;
+                // A separate reader keeps backup discovery from changing the active repository's save state.
+                var record = new FileNoteRepository(_root, id).Load(value =>
+                    matched = _dispatcher.Invoke(() => Matches(RtfDocumentCodec.Load(value.Rtf)),
+                        DispatcherPriority.Background, cancellationToken), out _);
+                return record is null ? (bool?)null : matched;
+            }, cancellationToken);
+        }
+        catch (Exception ex) when (IsNoteError(ex)) { return null; }
+    }
 
     public NoteWorkspace(string root, Func<NoteView, NoteBounds?, INoteSurface> createSurface)
     { _root = root; _createSurface = createSurface; _dispatcher = Dispatcher.CurrentDispatcher; Settings = new(root); }
@@ -154,7 +186,11 @@ internal sealed class NoteWorkspace : IDisposable
             entry.Title = session.View.NoteTitle;
             Publish();
         }
-        session.View.DocumentChanged += RefreshEntryTitle;
+        session.View.DocumentChanged += (sender, args) =>
+        {
+            RefreshEntryTitle(sender, args);
+            if (!_disposed) NoteBodyChanged?.Invoke(this, EventArgs.Empty);
+        };
         session.View.AppearanceChanged += RefreshEntryTitle; // NoteView.Dispose clears both subscriptions.
         entry.Hidden = false;
         entry.Error = null;

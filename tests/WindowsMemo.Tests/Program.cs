@@ -124,6 +124,7 @@ internal static class Program
                 Assert(threw);
             });
             RecoveryTests.Run(Check);
+            NoteListTests.RunOpenBodySearch(Check);
             StorageTests.Run(Check);
             TemporaryFileTests.Run(Check);
             PendingRecoveryTests.Run(Check);
