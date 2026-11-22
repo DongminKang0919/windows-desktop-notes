@@ -45,7 +45,8 @@ internal sealed class NoteListWindow : Window
         _delete = Button(trash ? "영구 삭제" : "휴지통으로 이동");
         _new.Style = (Style)FindResource("PrimaryButton");
         _show.Style = (Style)FindResource(trash || archive ? "PrimaryButton" : typeof(Button));
-        _delete.Style = (Style)FindResource("DangerButton");
+        _new.Margin = new Thickness(0);
+        _new.ToolTip = "새 메모 (Ctrl+N)";
         _feedbackPanel = new Border { Visibility = Visibility.Collapsed,
             Padding = NoteTheme.ActionPadding, Margin = new Thickness(0, 8, 0, 0), CornerRadius = NoteTheme.CornerRadius };
         AutomationProperties.SetAutomationId(_feedback, "NoteListFeedback");
@@ -57,19 +58,20 @@ internal sealed class NoteListWindow : Window
         var panel = new Grid { Margin = NoteTheme.WindowPadding, Background = NoteTheme.Surface };
         foreach (var height in new[] { GridLength.Auto, GridLength.Auto, GridLength.Auto, GridLength.Auto, new GridLength(1, GridUnitType.Star), GridLength.Auto, GridLength.Auto })
             panel.RowDefinitions.Add(new RowDefinition { Height = height });
-        var header = new DockPanel { LastChildFill = true, Margin = new Thickness(0, 0, 0, 10) };
+        var header = new DockPanel { LastChildFill = true, Margin = new Thickness(0, 0, 0, 18) };
         var navigation = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
         DockPanel.SetDock(navigation, Dock.Right); header.Children.Add(navigation);
         {
             var settings = new Button { Content = "설정", Height = 32, MinWidth = 56, FontSize = NoteTheme.MetaSize,
-                Padding = new Thickness(8, 2, 8, 2), Margin = new Thickness(6, 0, 0, 0) };
+                Padding = new Thickness(8, 2, 8, 2), Margin = new Thickness(0, 0, 8, 0) };
             settings.Click += (_, _) => { if (!_closed) _workspace.RequestSettings(); };
             navigation.Children.Add(settings);
         }
+        navigation.Children.Add(_new);
         header.Children.Add(new TextBlock { Text = "내 메모", FontSize = 24,
             FontWeight = FontWeights.Bold, VerticalAlignment = VerticalAlignment.Center });
         panel.Children.Add(header);
-        var tabs = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 4, 0, 12) };
+        var tabs = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 12) };
         foreach (var (section, label) in new[] { (Section.Notes, "메모 목록"), (Section.Archive, "보관함"), (Section.Trash, "휴지통") })
         {
             var tab = new Button { Content = label, Padding = new Thickness(12, 6, 12, 6), Margin = new Thickness(0, 0, 6, 0) };
@@ -106,8 +108,8 @@ internal sealed class NoteListWindow : Window
         Grid.SetRow(searchRow, 2); panel.Children.Add(searchRow);
         Grid.SetRow(_count, 3); panel.Children.Add(_count);
         var buttons = new WrapPanel();
-        buttons.Children.Add(_new);
         buttons.Children.Add(_show); buttons.Children.Add(_hide); buttons.Children.Add(_archiveNote); buttons.Children.Add(_delete);
+        _show.ToolTip = "선택한 메모에 적용 (Enter)";
         _hide.ToolTip = "바탕화면에서 숨깁니다. 메모 목록에서 다시 열 수 있습니다.";
         _archiveNote.ToolTip = "보관함으로 옮깁니다. 보관함에서 복원할 수 있습니다.";
         AutomationProperties.SetName(_list, "메모 목록");
@@ -130,17 +132,9 @@ internal sealed class NoteListWindow : Window
         style.Setters.Add(new Setter(AutomationProperties.NameProperty, new Binding(nameof(NoteListItem.Label)) { Mode = BindingMode.OneTime }));
         _list.ItemContainerStyle = style;
         Grid.SetRow(_list, 4); panel.Children.Add(_list);
-        _empty.Text = trash ? "휴지통이 비어 있습니다.\n삭제한 메모는 이곳에서 복원할 수 있습니다."
-            : archive ? "보관한 메모가 없습니다.\n메모의 더보기에서 보관할 수 있습니다."
-            : "메모가 없습니다.\n‘새 메모’로 생각을 적어 보세요.";
         _empty.IsHitTestVisible = false;
         Grid.SetRow(_empty, 4); panel.Children.Add(_empty); Content = panel;
-        _new.Click += (_, _) =>
-        {
-            if (!CanPresent || workspace.IsBusy) return;
-            try { workspace.Create(); SetFeedback("새 메모를 만들었습니다."); }
-            catch (Exception ex) when (NoteWorkspace.IsNoteError(ex)) { SetFeedback("새 메모를 열지 못했습니다. 기존 내용은 유지됩니다. 다시 시도하세요.", failed: true); }
-        };
+        _new.Click += (_, _) => CreateNote();
         _show.Click += async (_, _) => await ShowSelectedAsync();
         _hide.Click += async (_, _) => await HideSelectedAsync();
         _archiveNote.Click += async (_, _) => await ArchiveSelectedAsync();
@@ -180,7 +174,12 @@ internal sealed class NoteListWindow : Window
     private async void OnWindowKeyDown(object sender, KeyEventArgs e)
     {
         var modifiers = Keyboard.Modifiers;
-        if (e.Key == Key.F && modifiers == ModifierKeys.Control)
+        if (e.Key == Key.N && modifiers == ModifierKeys.Control && CurrentSection == Section.Notes)
+        {
+            e.Handled = true;
+            if (!e.IsRepeat) CreateNote();
+        }
+        else if (e.Key == Key.F && modifiers == ModifierKeys.Control)
         { _search.Focus(); _search.SelectAll(); e.Handled = true; }
         else if (_search.IsKeyboardFocusWithin && e.Key == Key.Escape && modifiers == ModifierKeys.None)
         { _search.Clear(); e.Handled = true; }
@@ -188,6 +187,12 @@ internal sealed class NoteListWindow : Window
         { _list.SelectedIndex = 0; FocusListSelection(); e.Handled = true; }
         else if (_list.IsKeyboardFocusWithin && modifiers == ModifierKeys.None && e.Key == Key.Delete && !_trash)
         { e.Handled = true; if (!e.IsRepeat) await DeleteSelectedAsync(); }
+    }
+    private void CreateNote()
+    {
+        if (!CanPresent || _workspace.IsBusy) return;
+        try { _workspace.Create(); SetFeedback("새 메모를 만들었습니다."); }
+        catch (Exception ex) when (NoteWorkspace.IsNoteError(ex)) { SetFeedback("새 메모를 열지 못했습니다. 기존 내용은 유지됩니다. 다시 시도하세요.", failed: true); }
     }
     private void FocusListSelection()
     {
@@ -203,17 +208,28 @@ internal sealed class NoteListWindow : Window
     }
     private static DataTemplate ItemTemplate()
     {
-        var row = new FrameworkElementFactory(typeof(StackPanel));
-        var title = new FrameworkElementFactory(typeof(TextBlock));
-        title.SetBinding(TextBlock.TextProperty, new Binding(nameof(NoteListItem.Title)) { Mode = BindingMode.OneTime });
-        title.SetValue(TextBlock.FontWeightProperty, FontWeights.SemiBold);
-        title.SetValue(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis);
-        row.AppendChild(title);
+        var row = new FrameworkElementFactory(typeof(DockPanel));
+        var badge = new FrameworkElementFactory(typeof(Border));
+        badge.SetValue(DockPanel.DockProperty, Dock.Right);
+        badge.SetValue(Border.BackgroundProperty, NoteTheme.Surface);
+        badge.SetValue(Border.CornerRadiusProperty, NoteTheme.CornerRadius);
+        badge.SetValue(Border.PaddingProperty, new Thickness(8, 3, 8, 3));
+        badge.SetValue(MarginProperty, new Thickness(12, 0, 0, 0));
+        badge.SetValue(VerticalAlignmentProperty, VerticalAlignment.Center);
         var status = new FrameworkElementFactory(typeof(TextBlock));
         status.SetBinding(TextBlock.TextProperty, new Binding(nameof(NoteListItem.StatusLabel)) { Mode = BindingMode.OneTime });
         status.SetValue(TextBlock.ForegroundProperty, NoteTheme.MutedInk);
         status.SetValue(TextBlock.FontSizeProperty, NoteTheme.MetaSize);
-        status.SetValue(MarginProperty, new Thickness(0, 4, 0, 0)); row.AppendChild(status);
+        badge.AppendChild(status);
+        row.AppendChild(badge);
+
+        var title = new FrameworkElementFactory(typeof(TextBlock));
+        title.SetBinding(TextBlock.TextProperty, new Binding(nameof(NoteListItem.Title)) { Mode = BindingMode.OneTime });
+        title.SetValue(TextBlock.FontWeightProperty, FontWeights.SemiBold);
+        title.SetValue(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis);
+        title.SetValue(VerticalAlignmentProperty, VerticalAlignment.Center);
+        title.SetBinding(ToolTipProperty, new Binding(nameof(NoteListItem.Title)) { Mode = BindingMode.OneTime });
+        row.AppendChild(title);
         return new DataTemplate(typeof(NoteListItem)) { VisualTree = row };
     }
     private async Task ShowSelectedAsync()
@@ -316,6 +332,7 @@ internal sealed class NoteListWindow : Window
         _show.Content = _trash || _archive ? "선택한 메모 복원" : "선택한 메모 열기";
         _show.Style = (Style)FindResource(_trash || _archive ? "PrimaryButton" : typeof(Button));
         _delete.Content = _trash ? "영구 삭제" : "휴지통으로 이동";
+        _delete.Style = (Style)FindResource(_trash ? "DangerButton" : typeof(Button));
         _filter.Visibility = _trash || _archive ? Visibility.Collapsed : Visibility.Visible;
         foreach (var (section, tab) in _tabs)
         { tab.Background = section == CurrentSection ? NoteTheme.Selection : Brushes.White; tab.BorderBrush = section == CurrentSection ? NoteTheme.Accent : NoteTheme.Line; }
@@ -337,10 +354,12 @@ internal sealed class NoteListWindow : Window
         }
         _count.Text = items.Length == all.Count ? $"메모 {items.Length}개" : $"검색 결과 {items.Length}개 · 전체 {all.Count}개";
         _count.TextWrapping = TextWrapping.Wrap;
-        _empty.Text = all.Count > 0 && items.Length == 0 ? "일치하는 메모가 없습니다.\n검색어나 상태 필터를 바꿔 보세요."
+        _empty.Text = all.Count > 0 && items.Length == 0
+            ? _trash || _archive ? "일치하는 메모가 없습니다.\n다른 제목으로 검색해 보세요."
+                : "일치하는 메모가 없습니다.\n검색어나 상태 필터를 바꿔 보세요."
             : _trash ? "휴지통이 비어 있습니다.\n삭제한 메모는 이곳에서 복원할 수 있습니다."
             : _archive ? "보관한 메모가 없습니다.\n메모 목록에서 ‘보관하기’를 선택할 수 있습니다."
-            : "메모가 없습니다.\n‘새 메모’로 생각을 적어 보세요.";
+            : "메모가 없습니다.\n‘새 메모’를 눌러 시작하세요.";
         _empty.Visibility = items.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
         if (!_workspace.CanUndoTrash) _undo.Visibility = Visibility.Collapsed;
         UpdateButtons();

@@ -446,7 +446,8 @@ internal static class NoteListTests
         for (int i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
             foreach (var child in Visuals(VisualTreeHelper.GetChild(root, i))) yield return child;
     }
-    private static Button Action(Window window, string text) => ((Grid)window.Content).Children.OfType<WrapPanel>().Single().Children.OfType<Button>().Single(button => Equals(button.Content, text));
+    private static Button Action(Window window, string text) => Visuals((Grid)window.Content)
+        .OfType<Button>().Single(button => Equals(button.Content, text));
     private static void Click(Button button) { Require(button.IsEnabled); button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); }
     private static string[] Fingerprint(string root) => Directory.GetFiles(root).OrderBy(path => path, StringComparer.Ordinal)
         .Select(path => $"{Path.GetFileName(path)}:{File.GetLastWriteTimeUtc(path).Ticks}:{Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path)))}").ToArray();
