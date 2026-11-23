@@ -1,6 +1,7 @@
 using System.Drawing;
 using System.Windows;
 using System.Windows.Threading;
+using WindowsMemo.Interop;
 using WindowsMemo.Views;
 using Forms = System.Windows.Forms;
 
@@ -12,6 +13,7 @@ internal sealed class TrayController : IDisposable
     private readonly NoteWorkspace _workspace;
     private readonly StartupService? _startupService;
     private readonly UpdaterService? _updater;
+    private readonly NewNoteHotkey _hotkey;
     private readonly Forms.ToolStripMenuItem _update = new("업데이트 확인 (로컬 시험)");
     private readonly Forms.ToolStripMenuItem _startup = new("로그인 시 자동 실행") { CheckOnClick = false, ToolTipText = "앱의 등록 상태입니다. Windows 시작 앱 설정이나 정책에서 별도로 차단할 수 있습니다." };
     private readonly Forms.ContextMenuStrip _menu = new();
@@ -37,6 +39,7 @@ internal sealed class TrayController : IDisposable
     public TrayController(Application app, NoteWorkspace workspace, StartupService? startupService, UpdaterService? updater = null)
     {
         _app = app; _workspace = workspace; _startupService = startupService; _updater = updater;
+        _hotkey = new(() => OnNew(this, EventArgs.Empty));
         try
         {
             _menu.Items.AddRange([_new, _list, _calendar, _archive, _undoArchive, _trash, _undoTrash, _recovery, new Forms.ToolStripSeparator(), _settings, _startup, new Forms.ToolStripSeparator(), _exit]);
@@ -65,9 +68,16 @@ internal sealed class TrayController : IDisposable
     private void Dispatch(Action action) => _app.Dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(() => { if (!_disposed) action(); }));
     private void OnNew(object? sender, EventArgs e) => Dispatch(() =>
     {
+        if (_exiting || _workspace.IsBusy) return;
         try { _workspace.Create(); }
         catch (Exception ex) when (NoteWorkspace.IsNoteError(ex)) { OnNotice(this, "새 메모를 열지 못했습니다. 기존 내용은 유지됩니다."); }
     });
+    internal void InitializeHotkey()
+    {
+        _hotkey.Initialize(_workspace.Settings.Current.NewNoteHotkey);
+        if (_hotkey.StartupError is { } error)
+            _tray.ShowBalloonTip(5000, "새 메모 전역 단축키", error, Forms.ToolTipIcon.Warning);
+    }
     private void OnList(object? sender, EventArgs e) => Dispatch(ShowList);
     private void OnCalendar(object? sender, EventArgs e) => Dispatch(() =>
     {
@@ -98,7 +108,7 @@ internal sealed class TrayController : IDisposable
     {
         if (_settingsWindow is null)
         {
-            _settingsWindow = new SettingsWindow(_workspace.Settings, _startupService, _workspace);
+            _settingsWindow = new SettingsWindow(_workspace.Settings, _startupService, _workspace, _hotkey);
             _settingsWindow.Closed += (_, _) => _settingsWindow = null;
             _settingsWindow.Show();
         }
@@ -242,6 +252,7 @@ internal sealed class TrayController : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _hotkey.Dispose();
         _workspace.Changed -= OnChanged; _workspace.ListRequested -= OnList; _workspace.Notice -= OnNotice;
         _workspace.ArchiveListRequested -= OnArchive;
         _workspace.TrashListRequested -= OnTrash;
