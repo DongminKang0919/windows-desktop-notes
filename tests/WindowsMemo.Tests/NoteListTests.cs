@@ -54,6 +54,50 @@ internal static class NoteListTests
         }
         public void Dispose() => Workspace.Dispose();
     }
+    internal static void RunOpenBodySearch(Action<string, Action> check)
+    {
+        var previous = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
+        try
+        {
+            check("본문 검색: 열린 메모의 최신 편집과 검색 취소", () =>
+            {
+                string root = Path.Combine(AppContext.BaseDirectory, "note-list-tests", Guid.NewGuid().ToString("N"));
+                var surfaces = new List<Surface>();
+                using var workspace = new NoteWorkspace(root, (view, _) =>
+                {
+                    var surface = new Surface(view);
+                    surfaces.Add(surface);
+                    return surface;
+                });
+                Wait(workspace.InitializeAsync());
+                var view = surfaces.Single().View;
+                view.SetCustomTitle("고정 제목");
+                var window = new NoteListWindow(workspace);
+                try
+                {
+                    var layout = (Grid)window.Content;
+                    var search = Visuals(layout).OfType<TextBox>().Single();
+                    var includeBody = Visuals(layout).OfType<CheckBox>().Single();
+                    includeBody.IsChecked = true;
+                    search.Text = "저장 전 검색어";
+                    Wait(Until(() => !Visuals(layout).OfType<TextBlock>().Any(text =>
+                        text.Text.Contains("본문 검색 중", StringComparison.Ordinal))));
+                    Require(List(window).Items.Count == 0);
+                    Require(view.InsertPlainText("저장 전 검색어"));
+                    Wait(Until(() => List(window).Items.Count == 1));
+                    search.Text = "일치하지 않는 검색어";
+                    search.Text = "저장 전 검색어";
+                    Wait(Until(() => List(window).Items.Count == 1));
+                    includeBody.IsChecked = false;
+                    Require(List(window).Items.Count == 0);
+                }
+                finally { window.Close(); }
+            });
+        }
+        finally { SynchronizationContext.SetSynchronizationContext(previous); }
+    }
+
     internal static void Run(Action<string, Action> check)
     {
         var previous = SynchronizationContext.Current;
@@ -249,6 +293,48 @@ internal static class NoteListTests
                 }
                 finally { window.Close(); }
             });
+            check("본문 검색: 저장본·탭·상태 필터·읽기 실패", () =>
+            {
+                using var f = new Fixture();
+                var window = new NoteListWindow(f.Workspace);
+                try
+                {
+                    var layout = (Grid)window.Content;
+                    var search = Visuals(layout).OfType<TextBox>().Single();
+                    var filter = Visuals(layout).OfType<ComboBox>().Single();
+                    var includeBody = Visuals(layout).OfType<CheckBox>().Single();
+                    var before = Fingerprint(f.Root);
+                    search.Text = "둘째 줄";
+                    Require(List(window).Items.Count == 0);
+                    includeBody.IsChecked = true;
+                    Wait(Until(() => List(window).Items.Count == 1));
+                    Require(((NoteListItem)List(window).Items[0]).Id == f.First);
+                    filter.SelectedIndex = 1;
+                    Require(List(window).Items.Count == 0);
+                    filter.SelectedIndex = 0;
+                    search.Text = "이번 달 독서";
+                    window.Navigate(NoteListWindow.Section.Archive);
+                    Wait(Until(() => List(window).Items.Count == 1));
+                    Require(((NoteListItem)List(window).Items[0]).Id == f.Archive);
+                    search.Text = "버린 메모";
+                    window.Navigate(NoteListWindow.Section.Trash);
+                    Wait(Until(() => List(window).Items.Count == 1));
+                    Require(((NoteListItem)List(window).Items[0]).Id == f.Trash);
+                    Require(before.SequenceEqual(Fingerprint(f.Root)) && f.Surfaces.Count == 0);
+
+                    window.Navigate(NoteListWindow.Section.Notes);
+                    using (var locked = new FileStream(new FileNoteRepository(f.Root, f.First).PrimaryPath,
+                        FileMode.Open, FileAccess.Read, FileShare.None))
+                    {
+                        search.Text = "다른 메모";
+                        Wait(Until(() => Visuals(layout).OfType<TextBlock>().Any(text =>
+                            text.Text.Contains("본문 확인 실패 1개", StringComparison.Ordinal))));
+                        Require(List(window).Items.Count == 1 && ((NoteListItem)List(window).Items[0]).Id == f.Second);
+                    }
+                }
+                finally { window.Close(); }
+            });
+
             check("삭제 실행 취소: 실패 시 휴지통/취소 대상 보존·재시도·보관함 복귀·새 삭제 우선", () =>
             {
                 using var f = new Fixture(); var window = new NoteListWindow(f.Workspace);

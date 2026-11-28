@@ -3,6 +3,7 @@ using System.Windows;
 using System.Windows.Controls;
 using Microsoft.Win32;
 using WindowsMemo.Infrastructure;
+using WindowsMemo.Interop;
 using WindowsMemo.Models;
 using WindowsMemo.Services;
 
@@ -13,6 +14,11 @@ internal sealed class SettingsWindow : Window
     private readonly SettingsService _settings;
     private readonly StartupService? _startup;
     private readonly ComboBox _font = new() { MinHeight = 34, IsTextSearchEnabled = true, MaxDropDownHeight = 280 };
+    private readonly NewNoteHotkey? _hotkey;
+    private readonly CheckBox _hotkeyEnabled = new() { Content = "다른 앱을 사용하는 중에도 새 메모 열기" };
+    private readonly ComboBox _hotkeyModifiers = new() { MinHeight = 34, MinWidth = 124 };
+    private readonly ComboBox _hotkeyLetter = new() { MinHeight = 34, MinWidth = 62 };
+    private readonly TextBlock _hotkeyStatus = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0) };
     private readonly ComboBox _paper = new() { MinHeight = 34 };
     private readonly TextBox _width = new() { MinHeight = 32, MaxLength = 4, Width = 90, Padding = new Thickness(6) };
     private readonly TextBox _height = new() { MinHeight = 32, MaxLength = 4, Width = 90, Padding = new Thickness(6) };
@@ -24,10 +30,11 @@ internal sealed class SettingsWindow : Window
     private bool _saving, _closed, _forceClose;
     internal void CloseForShutdown() { _forceClose = true; Close(); }
 
-    internal SettingsWindow(SettingsService settings, StartupService? startup, NoteWorkspace? workspace = null)
+    internal SettingsWindow(SettingsService settings, StartupService? startup, NoteWorkspace? workspace = null,
+        NewNoteHotkey? hotkey = null)
     {
         NoteTheme.Apply(this);
-        _settings = settings; _startup = startup;
+        _settings = settings; _startup = startup; _hotkey = hotkey;
         Title = "Windows 메모 · 설정"; Width = 480; Height = 610; MinWidth = 380; MinHeight = 460;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         Background = NoteTheme.Surface; Foreground = NoteTheme.Ink; FontFamily = NoteTheme.Font; FontSize = NoteTheme.BodySize;
@@ -72,6 +79,7 @@ internal sealed class SettingsWindow : Window
         _fields.Children.Add(new TextBlock { Text = "너비 260–1200 · 높이 200–1200", FontSize = NoteTheme.MetaSize, Foreground = NoteTheme.MutedInk, Margin = new Thickness(0, 4, 0, 14) });
         _showList.IsChecked = settings.Current.ShowListOnLaunch;
         _fields.Children.Add(_showList);
+        if (hotkey is not null) AddHotkeyFields();
         _fields.Children.Add(new Separator { Margin = new Thickness(0, 10, 0, 12) });
         _fields.Children.Add(new TextBlock { Text = "Windows 시작", FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 8) });
         _fields.Children.Add(_startupButton);
@@ -108,6 +116,31 @@ internal sealed class SettingsWindow : Window
         Closing += (_, e) => { if (_saving && !_forceClose) e.Cancel = true; };
         if (settings.LoadFailed) _status.Text = "이전 설정을 읽지 못해 기본값을 표시합니다. 메모는 그대로 유지됩니다. 저장하면 새 설정이 적용됩니다.";
         RefreshStartup();
+    }
+
+    private void AddHotkeyFields()
+    {
+        var shortcut = _settings.Current.NewNoteHotkey;
+        _hotkeyEnabled.IsChecked = shortcut is not null;
+        _hotkeyModifiers.ItemsSource = new[] { "Ctrl + Alt", "Ctrl + Shift" };
+        _hotkeyModifiers.SelectedIndex = shortcut?.UseShift == true ? 1 : 0;
+        _hotkeyLetter.ItemsSource = Enumerable.Range('A', 26).Select(letter => (char)letter).ToArray();
+        _hotkeyLetter.SelectedItem = (char)(shortcut?.Letter ?? 'N');
+        System.Windows.Automation.AutomationProperties.SetName(_hotkeyModifiers, "전역 단축키 조합 키");
+        System.Windows.Automation.AutomationProperties.SetName(_hotkeyLetter, "전역 단축키 문자");
+        var keys = new WrapPanel { Margin = new Thickness(0, 8, 0, 0), IsEnabled = shortcut is not null };
+        keys.Children.Add(_hotkeyModifiers);
+        keys.Children.Add(new TextBlock { Text = "+", Margin = new Thickness(8, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center });
+        keys.Children.Add(_hotkeyLetter);
+        _hotkeyEnabled.Checked += (_, _) => keys.IsEnabled = true;
+        _hotkeyEnabled.Unchecked += (_, _) => keys.IsEnabled = false;
+        _fields.Children.Add(new Separator { Margin = new Thickness(0, 10, 0, 12) });
+        _fields.Children.Add(new TextBlock { Text = "새 메모 전역 단축키", FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 8) });
+        _fields.Children.Add(_hotkeyEnabled);
+        _fields.Children.Add(keys);
+        _hotkeyStatus.Foreground = NoteTheme.MutedInk;
+        _hotkeyStatus.Text = _hotkey?.StartupError ?? string.Empty;
+        _fields.Children.Add(_hotkeyStatus);
     }
 
     private async Task RunBackupAsync(NoteWorkspace workspace, bool restore)
@@ -156,17 +189,36 @@ internal sealed class SettingsWindow : Window
         if (!int.TryParse(_width.Text, out int width) || !int.TryParse(_height.Text, out int height)
             || width is < 260 or > 1200 || height is < 200 or > 1200)
         { _status.Text = "너비는 260–1200, 높이는 200–1200 사이의 숫자를 입력하세요."; return; }
-        var value = new AppSettings(DefaultPaper: (string)((ComboBoxItem)_paper.SelectedItem).Tag,
-            NoteWidth: width, NoteHeight: height, ShowListOnLaunch: _showList.IsChecked == true, DefaultFontFamily: (string)_font.SelectedItem);
+        var shortcut = _settings.Current.NewNoteHotkey;
+        if (_hotkey is not null)
+            shortcut = _hotkeyEnabled.IsChecked == true
+                ? new NewNoteShortcut(_hotkeyModifiers.SelectedIndex == 1, (char)_hotkeyLetter.SelectedItem)
+                : null;
+        var value = _settings.Current with { DefaultPaper = (string)((ComboBoxItem)_paper.SelectedItem).Tag,
+            NoteWidth = width, NoteHeight = height, ShowListOnLaunch = _showList.IsChecked == true, NewNoteHotkey = shortcut, DefaultFontFamily = (string)_font.SelectedItem };
+        bool updateHotkey = _hotkey is not null && shortcut != _settings.Current.NewNoteHotkey;
+        if (updateHotkey && _hotkey!.Prepare(shortcut) is { } error)
+        {
+            _hotkeyStatus.Text = error;
+            _hotkeyStatus.BringIntoView();
+            return;
+        }
         _saving = true; _fields.IsEnabled = _save.IsEnabled = false;
         try
         {
             await _settings.SaveAsync(value);
+            if (updateHotkey) _hotkey!.Apply();
+            _hotkeyStatus.Text = _hotkey?.StartupError ?? string.Empty;
             if (!_closed) _status.Text = "설정을 저장했습니다. 새 메모부터 기본 색상·크기·글꼴이 적용됩니다.";
         }
         catch (Exception ex) when (FileNoteRepository.IsStorageError(ex))
         { if (!_closed) _status.Text = "설정을 저장하지 못했습니다. 이전 설정을 유지합니다. 폴더 권한과 디스크 공간을 확인하고 다시 시도하세요."; }
-        finally { _saving = false; if (!_closed) _fields.IsEnabled = _save.IsEnabled = true; }
+        finally
+        {
+            if (updateHotkey) _hotkey!.Cancel();
+            _saving = false;
+            if (!_closed) _fields.IsEnabled = _save.IsEnabled = true;
+        }
     }
 
     private void RefreshStartup()

@@ -53,6 +53,7 @@ internal static class Program
                 {
                     // Keep WPF dispatcher continuations even when the tray uses WinForms.
                     SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(app.Dispatcher));
+                    tray.InitializeHotkey();
                     await workspace.InitializeAsync(startup ? async () =>
                     {
                         // Explorer may not have created the desktop view yet at logon.

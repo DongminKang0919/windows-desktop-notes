@@ -139,7 +139,7 @@ internal static class SettingsTitleTests
         {
             string root = Root(); var settings = new SettingsService(root);
             Assert(settings.Current == new AppSettings() && !Directory.Exists(root));
-            var custom = new AppSettings(DefaultPaper: "Peach", NoteWidth: 480, NoteHeight: 360, ShowListOnLaunch: false, DefaultFontFamily: "Consolas");
+            var custom = new AppSettings(DefaultPaper: "Peach", NoteWidth: 480, NoteHeight: 360, ShowListOnLaunch: false, DefaultFontFamily: "Consolas", NewNoteHotkey: new(false, 'N'));
             Wait(settings.SaveAsync(custom)); Assert(new SettingsService(root).Current == custom);
             var views = new List<NoteView>(); var boundsList = new List<NoteBounds>();
             using var workspace = new NoteWorkspace(root, (view, bounds) => { views.Add(view); boundsList.Add(bounds!); return new Surface(bounds!); });
@@ -173,6 +173,7 @@ internal static class SettingsTitleTests
         check("설정 화면: 저장 버튼·진단 모드 자동 실행 비활성·제목 입력 창", () =>
         {
             string root = Root(); var settings = new SettingsService(root);
+            Wait(settings.SaveAsync(new(NewNoteHotkey: new(true, 'M'))));
             var window = new SettingsWindow(settings, null);
             var layout = (Grid)window.Content; layout.Measure(new Size(416, 470)); layout.Arrange(new Rect(0, 0, 416, 470)); layout.UpdateLayout();
             var children = Visuals(layout).ToArray();
@@ -186,6 +187,7 @@ internal static class SettingsTitleTests
             save.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); Wait(Until(() => save.IsEnabled));
             Assert(settings.Current.NoteWidth == 500 && settings.Current.DefaultPaper == "Sage");
             Assert(settings.Current.DefaultFontFamily == "Consolas");
+            Assert(new SettingsService(root).Current.NewNoteHotkey == new NewNoteShortcut(true, 'M'));
             Assert(children.OfType<Button>().Single(b => Equals(b.Content, "진단 모드에서는 자동 실행 변경 불가")).IsEnabled == false);
             window.Close();
             var title = new NoteTitleWindow("시험 제목"); title.Close();
