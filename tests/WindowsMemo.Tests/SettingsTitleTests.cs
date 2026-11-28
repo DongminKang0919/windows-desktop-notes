@@ -31,6 +31,30 @@ internal static class SettingsTitleTests
     private static string Root() => Path.Combine(AppContext.BaseDirectory, "settings-title-tests", Guid.NewGuid().ToString("N"));
     private static void RunCore(Action<string, Action> check)
     {
+        check("부분 가림: 현재/숨긴 메모의 본문 검색과 목록 제목에서 원문 제외", () =>
+        {
+            string root = Root(); NoteView? view = null;
+            using var workspace = new NoteWorkspace(root, (v, bounds) => { view = v; return new Surface(bounds!); });
+            Wait(workspace.InitializeAsync());
+            view!.InsertPlainText("public secret-value");
+            var run = PrivateText.Runs(view.TextEditor.Document).Single();
+            view.TextEditor.Selection.Select(run.ContentStart.GetPositionAtOffset(7)!, run.ContentEnd);
+            view.TogglePrivateSelection();
+            Guid id = workspace.Items.Single().Id;
+            Assert(!workspace.Items.Single().Title.Contains("secret-value"));
+            Assert(Wait(workspace.SearchBodyAsync([id], "secret-value", default)).Matches.Count == 0);
+            Assert(Wait(workspace.SearchBodyAsync([id], "public", default)).Matches.Contains(id));
+            Assert(Wait(workspace.HideAsync(id)));
+            Assert(Wait(workspace.SearchBodyAsync([id], "secret-value", default)).Matches.Count == 0);
+            Assert(Wait(workspace.SearchBodyAsync([id], "public", default)).Matches.Contains(id));
+        });
+        check("구형 설정: 글꼴 필드가 없어도 기존 기본 글꼴로 읽기", () =>
+        {
+            string root = Root(); Directory.CreateDirectory(root);
+            File.WriteAllText(new FileSettingsStore(root).FilePath, "{\"Version\":1,\"DefaultPaper\":\"Sage\",\"NoteWidth\":320,\"NoteHeight\":300,\"ShowListOnLaunch\":true}");
+            var settings = new SettingsService(root);
+            Assert(!settings.LoadFailed && settings.Current.DefaultFontFamily == "맑은 고딕");
+        });
         check("메모 제목: 본문과 독립·자동 제목 복귀·길이/줄바꿈/잘못된 유니코드 거부", () =>
         {
             using var view = new NoteView();
@@ -115,22 +139,29 @@ internal static class SettingsTitleTests
         {
             string root = Root(); var settings = new SettingsService(root);
             Assert(settings.Current == new AppSettings() && !Directory.Exists(root));
-            var custom = new AppSettings(DefaultPaper: "Peach", NoteWidth: 480, NoteHeight: 360, ShowListOnLaunch: false);
+            var custom = new AppSettings(DefaultPaper: "Peach", NoteWidth: 480, NoteHeight: 360, ShowListOnLaunch: false, DefaultFontFamily: "Consolas", NewNoteHotkey: new(false, 'N'));
             Wait(settings.SaveAsync(custom)); Assert(new SettingsService(root).Current == custom);
             var views = new List<NoteView>(); var boundsList = new List<NoteBounds>();
             using var workspace = new NoteWorkspace(root, (view, bounds) => { views.Add(view); boundsList.Add(bounds!); return new Surface(bounds!); });
             Wait(workspace.InitializeAsync());
             Assert(views[^1].Paper == "Peach" && boundsList[^1].Width == 480 && boundsList[^1].Height == 360);
+            Assert(views[^1].TextEditor.Document.FontFamily.Source == "Consolas");
+            views[^1].InsertPlainText("Consolas font persistence");
             Wait(workspace.Settings.SaveAsync(new(DefaultPaper: "Sage", NoteWidth: 400, NoteHeight: 280)));
             workspace.Create(); Assert(views[^1].Paper == "Sage" && boundsList[^1].Width == 400);
             Assert(views[0].Paper == "Peach" && boundsList[0].Width == 480);
+            Assert(views[0].TextEditor.Document.FontFamily.Source == "Consolas");
+            Assert(views[^1].TextEditor.Document.FontFamily.Source == "맑은 고딕");
+            Guid original = workspace.Items.First().Id;
+            Assert(Wait(workspace.HideAsync(original)) && Wait(workspace.ShowAsync(original)));
+            Assert(PrivateText.Runs(views[^1].TextEditor.Document).All(r => r.FontFamily.Source == "Consolas"));
         });
         check("설정 실패: 범위 거부·잠금 시 이전 설정 보존·손상 파일은 기본값과 안내", () =>
         {
             string root = Root(); var settings = new SettingsService(root); var store = new FileSettingsStore(root);
             Wait(settings.SaveAsync(new(DefaultPaper: "Sage")));
             var previous = settings.Current; byte[] bytes = File.ReadAllBytes(store.FilePath);
-            foreach (var invalid in new[] { previous with { NoteWidth = double.NaN }, previous with { NoteHeight = 1 }, previous with { DefaultPaper = "Unknown" } })
+            foreach (var invalid in new[] { previous with { NoteWidth = double.NaN }, previous with { NoteHeight = 1 }, previous with { DefaultPaper = "Unknown" }, previous with { DefaultFontFamily = "" }, previous with { DefaultFontFamily = null! }, previous with { DefaultFontFamily = "bad\nfont" } })
                 Throws(() => Wait(settings.SaveAsync(invalid)));
             using (var locked = new FileStream(store.FilePath, FileMode.Open, FileAccess.Read, FileShare.None))
                 Throws(() => Wait(settings.SaveAsync(new(DefaultPaper: "Peach"))));
@@ -142,16 +173,21 @@ internal static class SettingsTitleTests
         check("설정 화면: 저장 버튼·진단 모드 자동 실행 비활성·제목 입력 창", () =>
         {
             string root = Root(); var settings = new SettingsService(root);
+            Wait(settings.SaveAsync(new(NewNoteHotkey: new(true, 'M'))));
             var window = new SettingsWindow(settings, null);
             var layout = (Grid)window.Content; layout.Measure(new Size(416, 470)); layout.Arrange(new Rect(0, 0, 416, 470)); layout.UpdateLayout();
             var children = Visuals(layout).ToArray();
             var width = children.OfType<TextBox>().Single(t => System.Windows.Automation.AutomationProperties.GetName(t) == "새 메모 너비");
             width.Text = "500";
-            var paper = children.OfType<ComboBox>().Single();
+            var paper = children.OfType<ComboBox>().Single(c => System.Windows.Automation.AutomationProperties.GetName(c) == "새 메모 종이색");
             paper.SelectedIndex = 1;
+            var font = children.OfType<ComboBox>().Single(c => System.Windows.Automation.AutomationProperties.GetName(c) == "새 메모 기본 글꼴");
+            font.SelectedItem = "Consolas";
             var save = children.OfType<Button>().Single(b => Equals(b.Content, "설정 저장"));
             save.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); Wait(Until(() => save.IsEnabled));
             Assert(settings.Current.NoteWidth == 500 && settings.Current.DefaultPaper == "Sage");
+            Assert(settings.Current.DefaultFontFamily == "Consolas");
+            Assert(new SettingsService(root).Current.NewNoteHotkey == new NewNoteShortcut(true, 'M'));
             Assert(children.OfType<Button>().Single(b => Equals(b.Content, "진단 모드에서는 자동 실행 변경 불가")).IsEnabled == false);
             window.Close();
             var title = new NoteTitleWindow("시험 제목"); title.Close();

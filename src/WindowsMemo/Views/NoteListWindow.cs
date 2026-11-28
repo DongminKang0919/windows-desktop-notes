@@ -16,11 +16,12 @@ internal sealed class NoteListWindow : Window
     private bool _trash;
     private bool _archive;
     private readonly TextBox _search = new() { MaxLength = 80, MinHeight = 36, ToolTip = "제목 검색 (Ctrl+F)" };
-    private readonly CheckBox _includeBody = new() { Content = "본문 포함", Margin = new Thickness(8, 0, 0, 0),
-        VerticalAlignment = VerticalAlignment.Center };
-    private CancellationTokenSource? _bodySearch;
-    private readonly HashSet<Guid> _bodyMatches = [];
-    private int _unreadableBodies;
+    private readonly CheckBox _searchBody = new() { Content = "본문도 검색", Margin = new Thickness(8, 0, 0, 0),
+        ToolTip = "현재 탭의 제목과 본문을 검색합니다. 열린 메모의 저장 전 내용도 포함합니다." };
+    private NoteBodySearchResult? _bodyResult;
+    private CancellationTokenSource? _bodyCancellation;
+    private bool _bodySearchRunning, _bodySearchPending, _bodySearchLoading;
+    internal bool BodySearchPending => _bodySearchRunning || _bodySearchPending;
     private readonly ComboBox _filter = new() { MinWidth = 94, Margin = new Thickness(8, 0, 0, 0) };
     private readonly Dictionary<Section, Button> _tabs = [];
     private readonly Dictionary<Section, Guid?> _selection = [];
@@ -86,17 +87,14 @@ internal sealed class NoteListWindow : Window
         Grid.SetRow(tabs, 1); panel.Children.Add(tabs);
         var searchRow = new DockPanel { Margin = new Thickness(0, 0, 0, 12) };
         AutomationProperties.SetName(_search, "메모 제목 검색");
-        AutomationProperties.SetHelpText(_search, "검색어를 입력하세요. 본문까지 검색하려면 본문 포함을 선택하세요. 아래쪽 화살표로 검색 결과로 이동하고 Escape로 검색을 지웁니다.");
+        AutomationProperties.SetHelpText(_search, "제목의 일부를 입력하세요. 아래쪽 화살표로 검색 결과로 이동하고 Escape로 검색을 지웁니다.");
         AutomationProperties.SetName(_filter, "메모 상태 필터");
         foreach (string label in new[] { "전체 상태", "표시 중", "숨김", "처리 실패" }) _filter.Items.Add(label);
         _filter.SelectedIndex = 0;
         DockPanel.SetDock(_filter, Dock.Right); searchRow.Children.Add(_filter);
-        DockPanel.SetDock(_includeBody, Dock.Right); searchRow.Children.Add(_includeBody);
-        _includeBody.Checked += (_, _) => RestartSearch();
-        _includeBody.Unchecked += (_, _) => RestartSearch();
         var searchBox = new Grid();
         searchBox.Children.Add(_search);
-        var hint = new TextBlock { Text = "제목 검색  ·  Ctrl+F", Foreground = NoteTheme.MutedInk,
+        var hint = new TextBlock { Text = "검색어 입력  ·  Ctrl+F", Foreground = NoteTheme.MutedInk,
             Margin = new Thickness(12, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false };
         searchBox.Children.Add(hint);
         var clear = new Button { Content = "×", Width = 28, MinHeight = 28, Padding = new Thickness(0),
@@ -109,12 +107,18 @@ internal sealed class NoteListWindow : Window
         {
             hint.Visibility = _search.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
             clear.Visibility = _search.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
-            if (!_switching) RestartSearch();
+            if (!_switching) { QueueBodySearch(); Refresh(); }
         };
-        _filter.SelectionChanged += (_, _) => { if (!_switching) RestartSearch(); };
+        _filter.SelectionChanged += (_, _) => { if (!_switching) { QueueBodySearch(); Refresh(); } };
         searchRow.Children.Add(searchBox);
+        _searchBody.Checked += (_, _) => SearchScopeChanged();
+        _searchBody.Unchecked += (_, _) => SearchScopeChanged();
         Grid.SetRow(searchRow, 2); panel.Children.Add(searchRow);
-        Grid.SetRow(_count, 3); panel.Children.Add(_count);
+        var countRow = new DockPanel { LastChildFill = true };
+        _searchBody.VerticalAlignment = VerticalAlignment.Top;
+        DockPanel.SetDock(_searchBody, Dock.Right); countRow.Children.Add(_searchBody); countRow.Children.Add(_count);
+        Grid.SetRow(countRow, 3); panel.Children.Add(countRow);
+        AutomationProperties.SetLiveSetting(_count, AutomationLiveSetting.Polite);
         var buttons = new WrapPanel();
         buttons.Children.Add(_show); buttons.Children.Add(_hide); buttons.Children.Add(_archiveNote); buttons.Children.Add(_delete);
         _show.ToolTip = "선택한 메모에 적용 (Enter)";
@@ -161,13 +165,12 @@ internal sealed class NoteListWindow : Window
         _list.SelectionChanged += (_, _) => UpdateButtons();
         PreviewKeyDown += OnWindowKeyDown;
         workspace.Changed += OnChanged;
-        workspace.NoteBodyChanged += OnBodyChanged;
+        workspace.SearchContentChanged += OnSearchContentChanged;
         Closed += (_, _) =>
         {
             _closed = true; workspace.Changed -= OnChanged;
-            workspace.NoteBodyChanged -= OnBodyChanged;
-            _bodySearch?.Cancel();
-            _bodyMatches.Clear();
+            workspace.SearchContentChanged -= OnSearchContentChanged;
+            _bodyCancellation?.Cancel(); _bodySearchPending = false; _bodyResult = null;
             _list.ItemsSource = null; _items.Clear();
             _feedback.Text = ""; AutomationProperties.SetName(_feedback, "");
             _feedbackPanel.Visibility = Visibility.Collapsed;
@@ -180,7 +183,8 @@ internal sealed class NoteListWindow : Window
         _selection[CurrentSection] = (_list.SelectedItem as NoteListItem)?.Id;
         _trash = section == Section.Trash; _archive = section == Section.Archive;
         _restoredId = null; _feedbackPanel.Visibility = Visibility.Collapsed;
-        RestartSearch();
+        QueueBodySearch();
+        Refresh();
         if (_selection.TryGetValue(section, out var id)) _list.SelectedItem = _items.FirstOrDefault(item => item.Id == id);
     }
     private async void OnWindowKeyDown(object sender, KeyEventArgs e)
@@ -320,59 +324,55 @@ internal sealed class NoteListWindow : Window
         _restoredId = null; _reveal.Visibility = Visibility.Collapsed;
         _undo.Visibility = _workspace.CanUndoTrash ? Visibility.Visible : Visibility.Collapsed;
     }
-    private IReadOnlyList<NoteListItem> CurrentItems =>
-        _trash ? _workspace.TrashItems : _archive ? _workspace.ArchiveItems : _workspace.Items;
-
-    private bool MatchesStatus(NoteListItem item) =>
-        (_trash || _archive ? 0 : _filter.SelectedIndex) switch
-        { 1 => !item.Hidden, 2 => item.Hidden, 3 => item.Error is not null, _ => true };
-
-    private static bool MatchesTitle(NoteListItem item, string query) =>
-        item.Title.Contains(query, StringComparison.CurrentCultureIgnoreCase);
-
-    private void OnChanged(object? sender, EventArgs e) => RestartSearch();
-    private void OnBodyChanged(object? sender, EventArgs e)
+    private void OnChanged(object? sender, EventArgs e) { QueueBodySearch(); Refresh(); }
+    private void OnSearchContentChanged(object? sender, EventArgs e)
+    { if (_searchBody.IsChecked == true) { QueueBodySearch(); Refresh(); } }
+    private void SearchScopeChanged()
     {
-        if (_includeBody.IsChecked == true && _search.Text.Trim().Length > 0)
-            RestartSearch(keepResults: true);
+        bool body = _searchBody.IsChecked == true;
+        _search.ToolTip = body ? "제목과 본문 검색 (Ctrl+F)" : "제목 검색 (Ctrl+F)";
+        AutomationProperties.SetName(_search, body ? "메모 제목과 본문 검색" : "메모 제목 검색");
+        AutomationProperties.SetHelpText(_search, body
+            ? "현재 탭의 제목과 본문에서 찾습니다. 아래쪽 화살표로 결과 이동, Escape로 검색 지우기."
+            : "제목의 일부를 입력하세요. 아래쪽 화살표로 검색 결과로 이동하고 Escape로 검색을 지웁니다.");
+        QueueBodySearch(); Refresh();
     }
-
-    private async void RestartSearch(bool keepResults = false)
+    private void QueueBodySearch()
     {
-        _bodySearch?.Cancel();
-        _bodySearch = null;
-        if (!keepResults) _bodyMatches.Clear();
-        _unreadableBodies = 0;
-        string query = _search.Text.Trim();
-        if (!CanPresent || _workspace.IsBusy || _includeBody.IsChecked != true || query.Length == 0)
-        {
-            Refresh();
-            return;
-        }
-
-        using var search = new CancellationTokenSource();
-        _bodySearch = search;
-        Refresh();
+        _bodyCancellation?.Cancel();
+        _bodyResult = null;
+        _bodySearchPending = CanPresent && !_workspace.IsBusy && _searchBody.IsChecked == true && _search.Text.Trim().Length > 0;
+        _bodySearchLoading = _bodySearchPending;
+        if (_bodySearchPending && !_bodySearchRunning) RunBodySearchAsync();
+    }
+    private async void RunBodySearchAsync()
+    {
+        _bodySearchRunning = true;
         try
         {
-            await Task.Delay(250, search.Token);
-            var matches = new HashSet<Guid>();
-            int unreadable = 0;
-            foreach (var item in CurrentItems.Where(item => MatchesStatus(item) && !MatchesTitle(item, query)))
+            while (_bodySearchPending && CanPresent)
             {
-                bool? matched = await _workspace.MatchBodyAsync(item.Id, query, search.Token);
-                if (matched == true) matches.Add(item.Id);
-                if (matched is null) unreadable++;
+                _bodySearchPending = false;
+                using var cancellation = new CancellationTokenSource();
+                _bodyCancellation = cancellation;
+                try
+                {
+                    // Coalesce typing; cancellation never starts a parallel scan.
+                    await Task.Delay(250, cancellation.Token);
+                    var all = _trash ? _workspace.TrashItems : _archive ? _workspace.ArchiveItems : _workspace.Items;
+                    var ids = all.Where(MatchesState).Select(item => item.Id).ToArray();
+                    var result = await _workspace.SearchBodyAsync(ids, _search.Text, cancellation.Token);
+                    if (CanPresent && !cancellation.IsCancellationRequested)
+                    { _bodyResult = result; _bodySearchLoading = false; Refresh(); }
+                }
+                catch (OperationCanceledException) { }
+                finally { _bodyCancellation = null; }
             }
-            search.Token.ThrowIfCancellationRequested();
-            _bodyMatches.Clear();
-            _bodyMatches.UnionWith(matches);
-            _unreadableBodies = unreadable;
-            _bodySearch = null;
-            Refresh();
         }
-        catch (OperationCanceledException) when (search.IsCancellationRequested) { }
+        finally { _bodySearchRunning = false; }
     }
+    private bool MatchesState(NoteListItem item) => (_trash || _archive ? 0 : _filter.SelectedIndex) switch
+    { 1 => !item.Hidden, 2 => item.Hidden, 3 => item.Error is not null, _ => true };
     private void UpdateButtons()
     {
         _new.IsEnabled = !_workspace.IsBusy;
@@ -400,10 +400,10 @@ internal sealed class NoteListWindow : Window
         _filter.Visibility = _trash || _archive ? Visibility.Collapsed : Visibility.Visible;
         foreach (var (section, tab) in _tabs)
         { tab.Background = section == CurrentSection ? NoteTheme.Selection : Brushes.White; tab.BorderBrush = section == CurrentSection ? NoteTheme.Accent : NoteTheme.Line; }
-        var all = CurrentItems;
+        var all = _trash ? _workspace.TrashItems : _archive ? _workspace.ArchiveItems : _workspace.Items;
         string query = _search.Text.Trim();
-        var items = all.Where(item => MatchesStatus(item) &&
-            (MatchesTitle(item, query) || _bodyMatches.Contains(item.Id))).ToArray();
+        var items = all.Where(item => (item.Title.Contains(query, StringComparison.CurrentCultureIgnoreCase)
+            || (_searchBody.IsChecked == true && _bodyResult?.Matches.Contains(item.Id) == true)) && MatchesState(item)).ToArray();
         if (_items.Select(item => item.Id).SequenceEqual(items.Select(item => item.Id)))
         {
             for (int i = 0; i < items.Length; i++) if (_items[i] != items[i]) _items[i] = items[i];
@@ -417,12 +417,16 @@ internal sealed class NoteListWindow : Window
             if (!_list.IsKeyboardFocusWithin || _list.SelectedIndex < 0) FocusListSelection();
         }
         _count.Text = items.Length == all.Count ? $"메모 {items.Length}개" : $"검색 결과 {items.Length}개 · 전체 {all.Count}개";
-        if (_bodySearch is not null) _count.Text += " · 본문 검색 중…";
-        if (_unreadableBodies > 0) _count.Text += $" · 본문을 읽을 수 없는 메모 {_unreadableBodies}개";
+        if (_bodySearchLoading) _count.Text += " · 본문 검색 중…";
+        else if (_bodyResult is { } bodyResult)
+        {
+            if (bodyResult.Unreadable > 0) _count.Text += $"\n본문 확인 실패 {bodyResult.Unreadable}개 · 파일은 보존됩니다. 잠금 해제 후 검색을 다시 시도하세요.";
+            if (bodyResult.Backups > 0) _count.Text += $"\n이전 정상 백업으로 검색한 메모 {bodyResult.Backups}개 · 최근 내용과 다를 수 있습니다.";
+        }
         _count.TextWrapping = TextWrapping.Wrap;
-        _empty.Text = all.Count > 0 && items.Length == 0
-            ? _bodySearch is not null ? "메모 본문을 검색하고 있습니다…"
-                : _trash || _archive ? "일치하는 메모가 없습니다.\n다른 검색어를 입력해 보세요."
+        _empty.Text = _bodySearchLoading && items.Length == 0 ? "본문을 검색하고 있습니다…"
+            : all.Count > 0 && items.Length == 0
+            ? _trash || _archive ? "일치하는 메모가 없습니다.\n다른 검색어로 검색해 보세요."
                 : "일치하는 메모가 없습니다.\n검색어나 상태 필터를 바꿔 보세요."
             : _trash ? "휴지통이 비어 있습니다.\n삭제한 메모는 이곳에서 복원할 수 있습니다."
             : _archive ? "보관한 메모가 없습니다.\n메모 목록에서 ‘보관하기’를 선택할 수 있습니다."

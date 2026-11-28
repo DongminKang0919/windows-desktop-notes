@@ -1,4 +1,3 @@
-using System.Windows.Documents;
 using System.Windows.Threading;
 using WindowsMemo.Infrastructure;
 using WindowsMemo.Models;
@@ -49,7 +48,7 @@ internal sealed class NoteWorkspace : IDisposable
     public bool IsBusy => _busy || _disposed;
     internal TemporaryFileResult TemporaryFiles { get; private set; } = new(0, 0, 0, 0, false);
     public event EventHandler? Changed;
-    internal event EventHandler? NoteBodyChanged;
+    internal event EventHandler? SearchContentChanged;
     public event EventHandler? ListRequested;
     public event EventHandler? ArchiveListRequested;
     public event EventHandler? TrashListRequested;
@@ -71,36 +70,6 @@ internal sealed class NoteWorkspace : IDisposable
     public bool CanUndoArchive => _lastArchived is { } id && _entries.TryGetValue(id, out var entry) && entry.Archived;
     private IReadOnlyList<NoteListItem> List(bool trashed, bool archived = false) => _entries.Where(pair => pair.Value.Trashed == trashed && pair.Value.Archived == archived)
         .Select(pair => new NoteListItem(pair.Key, pair.Value.Hidden, pair.Value.Error, pair.Value.Trashed, pair.Value.Archived, pair.Value.Title)).ToArray();
-
-    internal async Task<bool?> MatchBodyAsync(Guid id, string query, CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        if (!_entries.TryGetValue(id, out var entry)) return null;
-        bool Matches(FlowDocument document) =>
-            new TextRange(document.ContentStart, document.ContentEnd).Text
-                .Contains(query, StringComparison.CurrentCultureIgnoreCase);
-
-        if (entry.Session is { } session)
-        {
-            return await _dispatcher.InvokeAsync(() =>
-                ReferenceEquals(entry.Session, session) && Matches(session.View.TextEditor.Document),
-                DispatcherPriority.Background, cancellationToken);
-        }
-
-        try
-        {
-            return await Task.Run(() =>
-            {
-                bool matched = false;
-                // A separate reader keeps backup discovery from changing the active repository's save state.
-                var record = new FileNoteRepository(_root, id).Load(value =>
-                    matched = _dispatcher.Invoke(() => Matches(RtfDocumentCodec.Load(value.Rtf)),
-                        DispatcherPriority.Background, cancellationToken), out _);
-                return record is null ? (bool?)null : matched;
-            }, cancellationToken);
-        }
-        catch (Exception ex) when (IsNoteError(ex)) { return null; }
-    }
 
     public NoteWorkspace(string root, Func<NoteView, NoteBounds?, INoteSurface> createSurface)
     { _root = root; _createSurface = createSurface; _dispatcher = Dispatcher.CurrentDispatcher; Settings = new(root); }
@@ -127,6 +96,62 @@ internal sealed class NoteWorkspace : IDisposable
     internal static bool IsNoteError(Exception ex) => FileNoteRepository.IsStorageError(ex)
         || ex is InvalidOperationException or System.ComponentModel.Win32Exception;
     private void Publish() { if (!_disposed) Changed?.Invoke(this, EventArgs.Empty); }
+
+    // No persistent index or retained documents: read one bounded note at a time.
+    internal async Task<NoteBodySearchResult> SearchBodyAsync(IEnumerable<Guid> ids, string query, CancellationToken cancellationToken)
+    {
+        query = query.Trim();
+        if (query.Length is 0 or > NoteTitleSummary.MaxLength) throw new ArgumentException("검색어 길이를 확인하세요.", nameof(query));
+        var matches = new HashSet<Guid>();
+        int unreadable = 0, backups = 0;
+        foreach (Guid id in ids.Distinct().ToArray())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (_disposed || _busy) throw new OperationCanceledException();
+            if (!_entries.TryGetValue(id, out var entry)) continue;
+            if (entry.Title.Contains(query, StringComparison.CurrentCultureIgnoreCase)) { matches.Add(id); continue; }
+            try
+            {
+                bool match;
+                if (entry.Session is { } session)
+                {
+                    var document = session.View.TextEditor.Document;
+                    match = PrivateText.DisplayText(document)
+                        .Contains(query, StringComparison.CurrentCultureIgnoreCase);
+                    // Give input/cancellation an opportunity between live documents too.
+                    await _dispatcher.InvokeAsync(() => { }, DispatcherPriority.Background, cancellationToken);
+                }
+                else
+                {
+                    // Use an independent reader so fallback cannot alter the saving repository's state.
+                    var repository = new FileNoteRepository(_root, id);
+                    var result = await Task.Run(() =>
+                    {
+                        bool found = false;
+                        var record = repository.Load(value =>
+                        {
+                            found = _dispatcher.InvokeAsync(() =>
+                            {
+                                var document = RtfDocumentCodec.Load(value.Rtf);
+                                return PrivateText.DisplayText(document)
+                                    .Contains(query, StringComparison.CurrentCultureIgnoreCase);
+                            }, DispatcherPriority.Background, cancellationToken).Task.GetAwaiter().GetResult();
+                        }, out bool recovered);
+                        return (Found: found, Missing: record is null, Recovered: recovered);
+                    }, cancellationToken);
+                    if (result.Missing) { unreadable++; continue; }
+                    if (result.Recovered) backups++;
+                    match = result.Found;
+                }
+                cancellationToken.ThrowIfCancellationRequested();
+                if (match) matches.Add(id);
+            }
+            catch (Exception ex) when (IsNoteError(ex)) { unreadable++; }
+        }
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_disposed) throw new OperationCanceledException();
+        return new(matches, unreadable, backups);
+    }
 
     public async Task InitializeAsync(Func<Task>? prepare = null)
     {
@@ -170,7 +195,7 @@ internal sealed class NoteWorkspace : IDisposable
         var offset = (_entries.Count % 10) * 28;
         var session = new NoteSession(entry.Repository, record, (view, bounds) =>
             _createSurface(view, bounds ?? new NoteBounds(48 + offset, 64 + offset, Settings.Current.NoteWidth, Settings.Current.NoteHeight)),
-            Settings.Current.DefaultPaper, entry.CalendarDate);
+            Settings.Current.DefaultPaper, Settings.Current.DefaultFontFamily, entry.CalendarDate);
         session.View.NewRequested += OnNew;
         session.View.ListRequested += OnList;
         session.View.CloseRequested += OnHide;
@@ -182,15 +207,12 @@ internal sealed class NoteWorkspace : IDisposable
         entry.Title = session.View.NoteTitle;
         void RefreshEntryTitle(object? sender, EventArgs args)
         {
+            SearchContentChanged?.Invoke(this, EventArgs.Empty);
             if (entry.Title == session.View.NoteTitle) return;
             entry.Title = session.View.NoteTitle;
             Publish();
         }
-        session.View.DocumentChanged += (sender, args) =>
-        {
-            RefreshEntryTitle(sender, args);
-            if (!_disposed) NoteBodyChanged?.Invoke(this, EventArgs.Empty);
-        };
+        session.View.DocumentChanged += RefreshEntryTitle;
         session.View.AppearanceChanged += RefreshEntryTitle; // NoteView.Dispose clears both subscriptions.
         entry.Hidden = false;
         entry.Error = null;
@@ -549,6 +571,6 @@ internal sealed class NoteWorkspace : IDisposable
         _disposed = true;
         foreach (var entry in _entries.Values) entry.Session?.Dispose();
         _entries.Clear();
-        Changed = null; ListRequested = null; ArchiveListRequested = null; TrashListRequested = null; SettingsRequested = null; Notice = null;
+        Changed = null; SearchContentChanged = null; ListRequested = null; ArchiveListRequested = null; TrashListRequested = null; SettingsRequested = null; Notice = null;
     }
 }

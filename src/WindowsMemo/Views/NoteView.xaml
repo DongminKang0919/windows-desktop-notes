@@ -7,6 +7,20 @@
  <UserControl.Resources>
   <ResourceDictionary>
   <ResourceDictionary.MergedDictionaries><ResourceDictionary Source="NoteStyles.xaml"/></ResourceDictionary.MergedDictionaries>
+  <Style x:Key="FormattingToggle" TargetType="ToggleButton">
+   <Setter Property="Background" Value="White"/>
+   <Setter Property="BorderBrush" Value="{x:Static local:NoteTheme.Line}"/>
+   <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ToggleButton">
+    <Border x:Name="Face" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" CornerRadius="7">
+     <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+    </Border>
+    <ControlTemplate.Triggers>
+     <Trigger Property="IsChecked" Value="True"><Setter TargetName="Face" Property="Background" Value="{x:Static local:NoteTheme.Selection}"/><Setter TargetName="Face" Property="BorderBrush" Value="{x:Static local:NoteTheme.Accent}"/></Trigger>
+     <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Face" Property="Opacity" Value="0.78"/></Trigger>
+     <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Face" Property="BorderThickness" Value="2"/><Setter TargetName="Face" Property="BorderBrush" Value="{x:Static local:NoteTheme.Accent}"/></Trigger>
+    </ControlTemplate.Triggers>
+   </ControlTemplate></Setter.Value></Setter>
+  </Style>
   <Style x:Key="Tool" TargetType="Button">
    <Setter Property="Width" Value="{x:Static local:NoteTheme.ToolSize}"/>
    <Setter Property="Height" Value="{x:Static local:NoteTheme.ToolSize}"/>
@@ -65,14 +79,16 @@
      <Button x:Name="MoreButton" Grid.Column="3" Style="{StaticResource Tool}" Content="⋯" ToolTip="더보기 (Alt+M)" AutomationProperties.Name="더보기" Click="More_OnClick"/>
     </Grid>
     <Grid x:Name="Body" Grid.Row="2" Margin="{x:Static local:NoteTheme.ContentPadding}">
-     <RichTextBox x:Name="Editor" Background="Transparent" BorderThickness="0" Padding="0"
+     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+     <WrapPanel x:Name="FormattingToolbar" Margin="0,0,0,6"/>
+     <RichTextBox Grid.Row="1" x:Name="Editor" IsInactiveSelectionHighlightEnabled="True" Background="Transparent" BorderThickness="0" Padding="0"
       VerticalScrollBarVisibility="Auto" AcceptsTab="True" AllowDrop="False" UndoLimit="100"
       FontSize="{x:Static local:NoteTheme.BodySize}" Foreground="{x:Static local:NoteTheme.Ink}"
       AutomationProperties.Name="메모 내용" PreviewKeyDown="Editor_OnPreviewKeyDown" PreviewMouseLeftButtonDown="Editor_OnMouseDown"
       PreviewTextInput="Editor_OnPreviewTextInput" TextChanged="Editor_OnTextChanged">
       <FlowDocument PagePadding="0"><Paragraph Margin="0,0,0,8"/></FlowDocument>
      </RichTextBox>
-     <TextBlock x:Name="Placeholder" Text="여기서 시작해 보세요…" Foreground="{x:Static local:NoteTheme.MutedInk}" IsHitTestVisible="False" Margin="0,2,0,0"/>
+     <TextBlock Grid.Row="1" x:Name="Placeholder" Text="여기서 시작해 보세요…" Foreground="{x:Static local:NoteTheme.MutedInk}" IsHitTestVisible="False" Margin="0,2,0,0"/>
     </Grid>
     <Grid x:Name="Footer" Grid.Row="3" Margin="22,0,12,10" MinHeight="18">
      <StackPanel Margin="0,0,20,0">

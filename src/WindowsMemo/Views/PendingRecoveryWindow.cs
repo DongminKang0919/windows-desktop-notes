@@ -130,6 +130,7 @@ internal sealed class PendingRecoveryWindow : Window
                     var preview = await _readPreview(file.Token);
                     if (_closed || version != _selectionVersion) continue;
                     var document = RtfDocumentCodec.Load(preview.Record.Rtf);
+                    PrivateText.Redact(document);
                     document.PagePadding = new Thickness(16);
                     _body.Document = document; _body.Background = NoteTheme.Paper(preview.Record.Paper); _preview = preview;
                     _status.Text = $"저장 시각 {preview.Record.UpdatedAtUtc.ToLocalTime():yyyy-MM-dd HH:mm:ss} · 복구할 내용을 확인하세요. 기존 사본의 편집과 상태는 유지합니다.";

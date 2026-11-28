@@ -17,13 +17,14 @@ internal sealed class NoteSession : IDisposable
     internal SaveState SaveState => _saves.State;
 
     public NoteSession(FileNoteRepository repository, NoteRecord? record,
-        Func<NoteView, NoteBounds?, INoteSurface> createSurface, string defaultPaper = "Butter", DateOnly? calendarDate = null)
+        Func<NoteView, NoteBounds?, INoteSurface> createSurface, string defaultPaper = "Butter", string defaultFontFamily = "맑은 고딕", DateOnly? calendarDate = null)
     {
         Id = repository.Id;
         View = new NoteView();
         try
         {
             if (record is not null) View.TextEditor.Document = RtfDocumentCodec.Load(record.Rtf);
+            else View.SetDefaultFont(defaultFontFamily);
             View.SetCustomTitle(record?.Title ?? calendarDate?.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture) ?? "");
             if (record is null && calendarDate is not null) View.InsertPlainText("☐ ");
             View.RefreshTitle();
