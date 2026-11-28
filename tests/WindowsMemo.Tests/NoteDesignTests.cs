@@ -65,7 +65,7 @@ internal static class NoteDesignTests
             view.SetSaveStatus("저장 실패", true); Assert(!view.IsCollapsed);
             view.SetSaveStatus("저장 완료", false);
             view.Measure(new Size(320, 300)); view.Arrange(new Rect(0,0,320,300)); view.UpdateLayout();
-            Assert(view.TextEditor.ActualWidth > 240 && view.TextEditor.ActualHeight > 180);
+            Assert(view.TextEditor.ActualWidth > 240 && view.TextEditor.ActualHeight > 110);
             Assert(((Button)view.FindName("MoreButton")).ActualWidth >= 28);
         });
     }

@@ -16,6 +16,13 @@ internal static class Program
     {
         try
         {
+            if (args.Contains("--editor-only"))
+            {
+                EditorFeatureTests.Run(Check); SettingsTitleTests.Run(Check); NoteDesignTests.Run(Check);
+                NoteListTests.Run(Check); PendingRecoveryUiTests.Run(Check); PreviewSchedulingTests.Run(Check);
+                Console.WriteLine($"PASS: {_passed} editor and related regression checks."); return 0;
+            }
+            if (args.Contains("--editor-render")) { EditorFeatureTests.Render(); SettingsTitleTests.Render(); return 0; }
             if (args.Length == 1 && args[0] == "--desktop-report") { DesktopVisibilityProbe.Run(); return 0; }
             if (args.Length == 1 && args[0] == "--settings-render") { SettingsTitleTests.Render(); return 0; }
             if (args.Length == 1 && args[0] == "--note-list-only")
@@ -139,6 +146,7 @@ internal static class Program
             StartupTests.Run(Check);
             InstanceActivationTests.Run(Check);
             SettingsTitleTests.Run(Check);
+            EditorFeatureTests.Run(Check);
             UpdateTests.Run(Check);
             UpdateDownloadTests.Run(Check);
             UpdatePackageTests.Run(Check);

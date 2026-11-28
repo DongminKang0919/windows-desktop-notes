@@ -4,6 +4,7 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Interop;
 
 namespace WindowsMemo.Views;
 
@@ -14,6 +15,9 @@ public partial class NoteView : UserControl, IDisposable
     private bool _rollingBack;
     private int _textLength;
     private bool _saveNeedsAttention;
+    private PrivateTextCover? _privateCover;
+    private Button? _revealButton;
+    private HwndSource? _inputSource;
     private MenuItem? _collapseItem;
     public string Paper { get; private set; } = "Butter";
     public bool IsCollapsed { get; private set; }
@@ -40,7 +44,18 @@ public partial class NoteView : UserControl, IDisposable
     {
         InitializeComponent();
         DataObject.AddPastingHandler(Editor, OnPasting);
+        DataObject.AddCopyingHandler(Editor, OnCopying);
         BuildMenu();
+        BuildFormattingToolbar();
+        Editor.SelectionChanged += OnSelectionChanged;
+        _privateCover = new PrivateTextCover(Editor) { IsHitTestVisible = false };
+        Grid.SetRow(_privateCover, 1);
+        Body.Children.Add(_privateCover);
+        Editor.LayoutUpdated += OnEditorLayoutUpdated;
+        Editor.LostKeyboardFocus += (_, _) => HidePrivateText();
+        CommandManager.AddPreviewExecutedHandler(Editor, OnClipboardCommand);
+        Loaded += OnLoaded;
+        Unloaded += OnUnloaded;
         PreviewKeyDown += OnViewKeyDown;
         RefreshTitle();
     }
@@ -125,6 +140,194 @@ public partial class NoteView : UserControl, IDisposable
         DocumentChanged?.Invoke(this, EventArgs.Empty);
     }
 
+    private readonly Dictionary<ToggleButton, (DependencyProperty Property, object Value)> _formatToggles = new();
+
+    private void BuildFormattingToolbar()
+    {
+        void Add(string glyph, string label, Action action, DependencyProperty? property = null, object? value = null,
+            Brush? color = null, TextDecorationCollection? decoration = null)
+        {
+            ButtonBase button = property is null ? new Button() : new ToggleButton();
+            button.Content = new TextBlock { Text = glyph, FontWeight = glyph == "B" ? FontWeights.Bold : FontWeights.Normal,
+                FontStyle = glyph == "I" ? FontStyles.Italic : FontStyles.Normal, TextDecorations = decoration,
+                Foreground = color ?? NoteTheme.Ink, HorizontalAlignment = HorizontalAlignment.Center };
+            button.Width = 28; button.Height = 28; button.MinHeight = 28; button.Padding = new Thickness(0);
+            button.Margin = new Thickness(0, 0, 0, 2);
+            button.ToolTip = label;
+            System.Windows.Automation.AutomationProperties.SetName(button, label);
+            button.Click += (_, _) => { action(); RefreshFormattingState(); };
+            if (button is ToggleButton toggle)
+            {
+                toggle.Style = (Style)FindResource("FormattingToggle");
+                _formatToggles.Add(toggle, (property!, value!));
+            }
+            FormattingToolbar.Children.Add(button);
+        }
+        Add("B", "굵게 (Ctrl+B)", ToggleBold, TextElement.FontWeightProperty, FontWeights.Bold);
+        Add("I", "기울임 (Ctrl+I)", ToggleItalic, TextElement.FontStyleProperty, FontStyles.Italic);
+        Add("U", "밑줄 (Ctrl+U)", ToggleUnderline, Inline.TextDecorationsProperty, TextDecorationLocation.Underline,
+            decoration: TextDecorations.Underline);
+        Add("S", "취소선", ToggleStrikethrough, Inline.TextDecorationsProperty, TextDecorationLocation.Strikethrough,
+            decoration: TextDecorations.Strikethrough);
+        Add("A", "기본 글자색", () => ApplyColor(NoteTheme.Ink));
+        Add("A", "빨강", () => ApplyColor(Brushes.Firebrick), color: Brushes.Firebrick);
+        Add("A", "파랑", () => ApplyColor(Brushes.RoyalBlue), color: Brushes.RoyalBlue);
+        Add("•", "글머리 목록", ToggleBullets);
+        Add("1.", "번호 목록", ToggleNumbering);
+        Add("</>", "코드 블록 추가 / 제거", ToggleCodeBlock);
+        Add("복사", "현재 코드 블록 복사", CopyCodeBlock);
+        Add("가림", "선택한 부분 가리기 / 해제", TogglePrivateSelection);
+        _revealButton = new Button { Content = "눌러 보기", Padding = new Thickness(0), Width = 70, Height = 28, MinHeight = 28,
+            ToolTip = "누르고 있는 동안 가린 내용 보기 (키보드: Space 누르기)", Margin = new Thickness(0, 0, 0, 2) };
+        System.Windows.Automation.AutomationProperties.SetName(_revealButton, "누르고 있는 동안 가린 내용 보기");
+        _revealButton.PreviewMouseLeftButtonDown += (_, e) =>
+        {
+            _revealButton.Focus();
+            if (_revealButton.CaptureMouse()) RevealPrivateText();
+            e.Handled = true;
+        };
+        _revealButton.PreviewMouseLeftButtonUp += (_, e) => { HidePrivateText(); _revealButton.ReleaseMouseCapture(); e.Handled = true; };
+        _revealButton.LostMouseCapture += (_, _) => HidePrivateText();
+        _revealButton.MouseLeave += (_, _) => { HidePrivateText(); _revealButton.ReleaseMouseCapture(); };
+        _revealButton.PreviewKeyDown += (_, e) => { if (e.Key == Key.Space && !e.IsRepeat) { RevealPrivateText(); e.Handled = true; } };
+        _revealButton.PreviewKeyUp += (_, e) => { if (e.Key == Key.Space) { HidePrivateText(); e.Handled = true; } };
+        _revealButton.LostKeyboardFocus += (_, _) => HidePrivateText();
+        _revealButton.IsEnabledChanged += (_, _) => { if (!_revealButton.IsEnabled) HidePrivateText(); };
+        FormattingToolbar.Children.Add(_revealButton);
+    }
+    private void OnSelectionChanged(object sender, RoutedEventArgs e)
+    {
+        HidePrivateText();
+        RefreshFormattingState();
+    }
+    private void OnEditorLayoutUpdated(object? sender, EventArgs e) => _privateCover?.InvalidateVisual();
+    internal void RevealPrivateText()
+    {
+        if (_privateCover is null || !IsEnabled) return;
+        _privateCover.Revealed = true; _privateCover.InvalidateVisual();
+    }
+    internal void HidePrivateText()
+    {
+        if (_privateCover is null) return;
+        _privateCover.Revealed = false; _privateCover.InvalidateVisual();
+    }
+    public void TogglePrivateSelection()
+    {
+        if (Editor.Selection.IsEmpty) { NoticeLabel.Text = "가릴 부분을 먼저 드래그해 선택하세요."; return; }
+        var selected = Services.PrivateText.Runs(Editor.Document).Where(r => r.ContentStart.CompareTo(Editor.Selection.End) < 0
+            && r.ContentEnd.CompareTo(Editor.Selection.Start) > 0).ToArray();
+        bool marked = selected.Length > 0 && selected.All(Services.PrivateText.IsMarked);
+        Editor.Selection.ApplyPropertyValue(TextElement.BackgroundProperty, marked ? Brushes.Transparent : Services.PrivateText.Marker);
+        HidePrivateText(); RefreshTitle(); Editor.Focus();
+    }
+    private static readonly Brush CodeBackground = new SolidColorBrush(Color.FromRgb(235, 238, 241));
+    public void ToggleCodeBlock()
+    {
+        var paragraphs = new List<Paragraph>();
+        var seen = new HashSet<Paragraph>();
+        var end = Editor.Selection.IsEmpty ? Editor.CaretPosition : Editor.Selection.End.GetInsertionPosition(LogicalDirection.Backward);
+        for (var pointer = Editor.Selection.Start; pointer is not null && pointer.CompareTo(end) <= 0;
+            pointer = pointer.GetNextContextPosition(LogicalDirection.Forward))
+            if (pointer.Paragraph is { } paragraph && seen.Add(paragraph)) paragraphs.Add(paragraph);
+        if (paragraphs.Count == 0 && Editor.CaretPosition.GetInsertionPosition(LogicalDirection.Forward)?.Paragraph is { } current)
+            paragraphs.Add(current);
+        bool remove = paragraphs.Count > 0 && paragraphs.All(p => p.Background is SolidColorBrush b && b.Color == ((SolidColorBrush)CodeBackground).Color);
+        Editor.BeginChange();
+        try
+        {
+            foreach (var paragraph in paragraphs)
+            {
+                paragraph.Background = remove ? Brushes.Transparent : CodeBackground;
+                paragraph.FontFamily = remove ? Editor.Document.FontFamily : new FontFamily("Consolas");
+                paragraph.Padding = remove ? new Thickness(0) : new Thickness(8, 2, 8, 2);
+                paragraph.Margin = remove ? new Thickness(0, 0, 0, 8) : new Thickness(0);
+                paragraph.BorderThickness = new Thickness(0);
+            }
+        }
+        finally { Editor.EndChange(); }
+        Editor.Focus();
+    }
+    public void CopyCodeBlock()
+    {
+        string? text = CurrentCodeBlockText();
+        if (text is null) return;
+        try { Clipboard.SetText(text); }
+        catch (System.Runtime.InteropServices.COMException) { NoticeLabel.Text = "클립보드를 사용 중입니다. 다시 복사하세요."; }
+    }
+    internal string? CurrentCodeBlockText()
+    {
+        var paragraph = Editor.Selection.Start.GetInsertionPosition(LogicalDirection.Forward)?.Paragraph
+            ?? Editor.CaretPosition.GetInsertionPosition(LogicalDirection.Backward)?.Paragraph;
+        static bool Code(Block? block) => block is Paragraph p && p.Background is SolidColorBrush b && b.Color == ((SolidColorBrush)CodeBackground).Color;
+        if (!Code(paragraph)) { NoticeLabel.Text = "복사할 코드 블록 안을 먼저 클릭하세요."; return null; }
+        var first = paragraph!;
+        var last = paragraph!;
+        while (Code(first.PreviousBlock)) first = (Paragraph)first.PreviousBlock;
+        while (Code(last.NextBlock)) last = (Paragraph)last.NextBlock;
+        if (HasPrivateText(first.ContentStart, last.ContentEnd))
+        { NoticeLabel.Text = "가린 내용이 포함된 코드는 가림을 해제한 후 복사하세요."; return null; }
+        string text = new TextRange(first.ContentStart, last.ContentEnd).Text;
+        return text.EndsWith("\r\n", StringComparison.Ordinal) ? text[..^2] : text;
+    }
+    private bool HasPrivateText(TextPointer start, TextPointer end) => Services.PrivateText.Runs(Editor.Document).Any(r =>
+        Services.PrivateText.IsMarked(r) && r.ContentStart.CompareTo(end) < 0 && r.ContentEnd.CompareTo(start) > 0);
+    private void OnClipboardCommand(object sender, ExecutedRoutedEventArgs e)
+    {
+        if ((e.Command == ApplicationCommands.Copy || e.Command == ApplicationCommands.Cut)
+            && HasPrivateText(Editor.Selection.Start, Editor.Selection.End))
+        { e.Handled = true; NoticeLabel.Text = "가린 내용은 가림을 해제한 후 복사하거나 잘라내세요."; }
+    }
+    private void OnCopying(object sender, DataObjectCopyingEventArgs e)
+    {
+        if (!HasPrivateText(Editor.Selection.Start, Editor.Selection.End)) return;
+        e.CancelCommand();
+        NoticeLabel.Text = "가린 내용은 가림을 해제한 후 복사하세요.";
+    }
+    private void OnLoaded(object sender, RoutedEventArgs e)
+    {
+        if (_inputSource is not null) return;
+        _inputSource = PresentationSource.FromVisual(this) as HwndSource;
+        _inputSource?.AddHook(OnWindowMessage);
+    }
+    private void OnUnloaded(object sender, RoutedEventArgs e)
+    {
+        HidePrivateText();
+        _inputSource?.RemoveHook(OnWindowMessage); _inputSource = null;
+    }
+    private IntPtr OnWindowMessage(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (message == 0x0008 || (message == 0x001C && wParam == IntPtr.Zero)
+            || (message == 0x0006 && (wParam.ToInt64() & 0xffff) == 0)) HidePrivateText();
+        return IntPtr.Zero;
+    }
+    private void RefreshFormattingState()
+    {
+        foreach (var (toggle, format) in _formatToggles)
+        {
+            object current = Editor.Selection.GetPropertyValue(format.Property);
+            toggle.IsChecked = format.Value is TextDecorationLocation location
+                ? current is TextDecorationCollection decorations && decorations.Any(d => d.Location == location)
+                : Equals(current, format.Value);
+        }
+    }
+    public void SetDefaultFont(string family)
+    {
+        var font = new FontFamily(family);
+        Editor.FontFamily = font;
+        Editor.Document.FontFamily = font;
+    }
+    public void ToggleItalic() => Execute(EditingCommands.ToggleItalic);
+    public void ToggleUnderline() => Execute(EditingCommands.ToggleUnderline);
+    public void ToggleStrikethrough()
+    {
+        var decorations = (Editor.Selection.GetPropertyValue(Inline.TextDecorationsProperty) as TextDecorationCollection)?.Clone()
+            ?? new TextDecorationCollection();
+        var strikes = decorations.Where(d => d.Location == TextDecorationLocation.Strikethrough).ToArray();
+        if (strikes.Length > 0) foreach (var strike in strikes) decorations.Remove(strike);
+        else decorations.Add(TextDecorations.Strikethrough[0]);
+        Editor.Selection.ApplyPropertyValue(Inline.TextDecorationsProperty, decorations);
+        Editor.Focus();
+    }
     public void ToggleBold() => Execute(EditingCommands.ToggleBold);
     public void ToggleBullets() => Execute(EditingCommands.ToggleBullets);
     public void ToggleNumbering() => Execute(EditingCommands.ToggleNumbering);
@@ -195,7 +398,7 @@ public partial class NoteView : UserControl, IDisposable
     private void RefreshTitle(string text)
     {
         _textLength = text.Length;
-        NoteTitle = CustomTitle.Length > 0 ? CustomTitle : Services.NoteTitleSummary.FromText(text);
+        NoteTitle = CustomTitle.Length > 0 ? CustomTitle : Services.NoteTitleSummary.FromDocument(Editor.Document);
         Placeholder.Visibility = text.AsSpan().Trim().IsEmpty ? Visibility.Visible : Visibility.Collapsed;
     }
     private void Header_OnMouseDown(object sender, MouseButtonEventArgs e)
@@ -248,6 +451,9 @@ public partial class NoteView : UserControl, IDisposable
         menu.Items.Add(new Separator());
         var formatting = new MenuItem { Header = "글자 서식", MinHeight = NoteTheme.ToolSize };
         formatting.Items.Add(Item("굵게 (Ctrl+B)", ToggleBold));
+        formatting.Items.Add(Item("기울임 (Ctrl+I)", ToggleItalic));
+        formatting.Items.Add(Item("밑줄 (Ctrl+U)", ToggleUnderline));
+        formatting.Items.Add(Item("취소선", ToggleStrikethrough));
         formatting.Items.Add(Item("기본 글자색", () => ApplyColor(NoteTheme.Ink)));
         formatting.Items.Add(Item("빨강", () => ApplyColor(Brushes.Firebrick)));
         formatting.Items.Add(Item("파랑", () => ApplyColor(Brushes.RoyalBlue)));
@@ -338,7 +544,16 @@ public partial class NoteView : UserControl, IDisposable
         _disposed = true;
         _titleWindow?.Close(); _titleWindow = null;
         DataObject.RemovePastingHandler(Editor, OnPasting);
+        DataObject.RemoveCopyingHandler(Editor, OnCopying);
         PreviewKeyDown -= OnViewKeyDown;
+        Editor.SelectionChanged -= OnSelectionChanged;
+        Editor.LayoutUpdated -= OnEditorLayoutUpdated;
+        CommandManager.RemovePreviewExecutedHandler(Editor, OnClipboardCommand);
+        Loaded -= OnLoaded; Unloaded -= OnUnloaded;
+        OnUnloaded(this, new RoutedEventArgs());
+        HidePrivateText();
+        _revealButton?.ReleaseMouseCapture();
+        _formatToggles.Clear();
         if (MoreButton.ContextMenu is { } menu) { menu.IsOpen = false; menu.Items.Clear(); MoreButton.ContextMenu = null; }
         _collapseItem = null;
         AppearanceChanged = null;

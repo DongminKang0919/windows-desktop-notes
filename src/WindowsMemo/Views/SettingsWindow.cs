@@ -12,6 +12,7 @@ internal sealed class SettingsWindow : Window
 {
     private readonly SettingsService _settings;
     private readonly StartupService? _startup;
+    private readonly ComboBox _font = new() { MinHeight = 34, IsTextSearchEnabled = true, MaxDropDownHeight = 280 };
     private readonly ComboBox _paper = new() { MinHeight = 34 };
     private readonly TextBox _width = new() { MinHeight = 32, MaxLength = 4, Width = 90, Padding = new Thickness(6) };
     private readonly TextBox _height = new() { MinHeight = 32, MaxLength = 4, Width = 90, Padding = new Thickness(6) };
@@ -40,12 +41,24 @@ internal sealed class SettingsWindow : Window
         var scroll = new ScrollViewer { Content = card, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
         Grid.SetRow(scroll, 1); grid.Children.Add(scroll);
         _fields.Children.Add(new TextBlock { Text = "새 메모 기본값", FontWeight = FontWeights.SemiBold });
-        _fields.Children.Add(new TextBlock { Text = "색상과 크기는 앞으로 만드는 메모에 적용됩니다.", TextWrapping = TextWrapping.Wrap, Foreground = NoteTheme.MutedInk, Margin = new Thickness(0, 6, 0, 12) });
+        _fields.Children.Add(new TextBlock { Text = "색상·크기·글꼴은 앞으로 만드는 메모에 적용됩니다.", TextWrapping = TextWrapping.Wrap, Foreground = NoteTheme.MutedInk, Margin = new Thickness(0, 6, 0, 12) });
         _fields.Children.Add(new TextBlock { Text = "종이색", Margin = new Thickness(0, 0, 0, 6) });
         foreach (var (label, value) in new[] { ("버터", "Butter"), ("세이지", "Sage"), ("피치", "Peach") })
             _paper.Items.Add(new ComboBoxItem { Content = label, Tag = value });
         _paper.SelectedItem = _paper.Items.Cast<ComboBoxItem>().Single(i => (string)i.Tag == settings.Current.DefaultPaper);
         _fields.Children.Add(_paper);
+        _fields.Children.Add(new TextBlock { Text = "기본 글꼴", Margin = new Thickness(0, 18, 0, 6) });
+        var families = System.Windows.Media.Fonts.SystemFontFamilies.Select(f => f.Source)
+            .Append(settings.Current.DefaultFontFamily).Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(name => name, StringComparer.CurrentCultureIgnoreCase).ToArray();
+        _font.ItemsSource = families;
+        _font.SelectedItem = families.First(name => string.Equals(name, settings.Current.DefaultFontFamily, StringComparison.OrdinalIgnoreCase));
+        System.Windows.Automation.AutomationProperties.SetName(_font, "새 메모 기본 글꼴");
+        _fields.Children.Add(_font);
+        var preview = new TextBlock { Text = "가나다 ABC abc 0123", FontSize = 17, TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 8, 0, 0), FontFamily = new System.Windows.Media.FontFamily((string)_font.SelectedItem) };
+        _font.SelectionChanged += (_, _) => { if (_font.SelectedItem is string family) preview.FontFamily = new System.Windows.Media.FontFamily(family); };
+        _fields.Children.Add(preview);
         _fields.Children.Add(new TextBlock { Text = "새 메모 크기", Margin = new Thickness(0, 18, 0, 8) });
         var size = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
         size.Children.Add(new TextBlock { Text = "너비 ", VerticalAlignment = VerticalAlignment.Center }); size.Children.Add(_width);
@@ -144,12 +157,12 @@ internal sealed class SettingsWindow : Window
             || width is < 260 or > 1200 || height is < 200 or > 1200)
         { _status.Text = "너비는 260–1200, 높이는 200–1200 사이의 숫자를 입력하세요."; return; }
         var value = new AppSettings(DefaultPaper: (string)((ComboBoxItem)_paper.SelectedItem).Tag,
-            NoteWidth: width, NoteHeight: height, ShowListOnLaunch: _showList.IsChecked == true);
+            NoteWidth: width, NoteHeight: height, ShowListOnLaunch: _showList.IsChecked == true, DefaultFontFamily: (string)_font.SelectedItem);
         _saving = true; _fields.IsEnabled = _save.IsEnabled = false;
         try
         {
             await _settings.SaveAsync(value);
-            if (!_closed) _status.Text = "설정을 저장했습니다. 새 메모부터 기본 색상과 크기가 적용됩니다.";
+            if (!_closed) _status.Text = "설정을 저장했습니다. 새 메모부터 기본 색상·크기·글꼴이 적용됩니다.";
         }
         catch (Exception ex) when (FileNoteRepository.IsStorageError(ex))
         { if (!_closed) _status.Text = "설정을 저장하지 못했습니다. 이전 설정을 유지합니다. 폴더 권한과 디스크 공간을 확인하고 다시 시도하세요."; }

@@ -35,6 +35,7 @@ internal static class PendingRecoveryUiTests
                 sample.Blocks.Add(new Paragraph(new Run("산책하며 떠오른 생각")));
                 sample.Blocks.Add(new Paragraph(new Run("☐ 주말 산책길 찾아보기")));
                 sample.Blocks.Add(new Paragraph(new Run("☑ 읽고 싶은 책 적어두기")));
+                sample.Blocks.Add(new Paragraph(new Run("private-preview-secret") { Background = PrivateText.Marker }));
                 var record = new NoteRecord(4, Guid.NewGuid(), RtfDocumentCodec.Save(sample),
                     new(48, 64, 320, 300), now.AddDays(-1), now, Paper: "Sage");
                 var seed = new FileNoteRepository(Path.Combine(root, "seed"), record.Id); seed.Save(record);
@@ -53,6 +54,7 @@ internal static class PendingRecoveryUiTests
                     list.SelectedItem = list.Items.OfType<PendingNoteFile>().Single(file => file.Token == token);
                     Wait(Until(() => recover.IsEnabled));
                     Require(new TextRange(preview.Document.ContentStart, preview.Document.ContentEnd).Text.Contains("산책하며"));
+                    Require(!new TextRange(preview.Document.ContentStart, preview.Document.ContentEnd).Text.Contains("private-preview-secret"));
                     layout.Measure(new Size(576, 536)); layout.Arrange(new Rect(0, 0, 576, 536)); layout.UpdateLayout();
                     string images = Path.Combine(AppContext.BaseDirectory, "ui-previews"); Directory.CreateDirectory(images);
                     NoteDesignTests.Save(layout, 576, 536, 1.5, Path.Combine(images, "pending-recovery-150.png"));

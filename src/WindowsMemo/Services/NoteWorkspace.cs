@@ -116,7 +116,7 @@ internal sealed class NoteWorkspace : IDisposable
                 if (entry.Session is { } session)
                 {
                     var document = session.View.TextEditor.Document;
-                    match = new System.Windows.Documents.TextRange(document.ContentStart, document.ContentEnd).Text
+                    match = PrivateText.DisplayText(document)
                         .Contains(query, StringComparison.CurrentCultureIgnoreCase);
                     // Give input/cancellation an opportunity between live documents too.
                     await _dispatcher.InvokeAsync(() => { }, DispatcherPriority.Background, cancellationToken);
@@ -133,7 +133,7 @@ internal sealed class NoteWorkspace : IDisposable
                             found = _dispatcher.InvokeAsync(() =>
                             {
                                 var document = RtfDocumentCodec.Load(value.Rtf);
-                                return new System.Windows.Documents.TextRange(document.ContentStart, document.ContentEnd).Text
+                                return PrivateText.DisplayText(document)
                                     .Contains(query, StringComparison.CurrentCultureIgnoreCase);
                             }, DispatcherPriority.Background, cancellationToken).Task.GetAwaiter().GetResult();
                         }, out bool recovered);
@@ -195,7 +195,7 @@ internal sealed class NoteWorkspace : IDisposable
         var offset = (_entries.Count % 10) * 28;
         var session = new NoteSession(entry.Repository, record, (view, bounds) =>
             _createSurface(view, bounds ?? new NoteBounds(48 + offset, 64 + offset, Settings.Current.NoteWidth, Settings.Current.NoteHeight)),
-            Settings.Current.DefaultPaper, entry.CalendarDate);
+            Settings.Current.DefaultPaper, Settings.Current.DefaultFontFamily, entry.CalendarDate);
         session.View.NewRequested += OnNew;
         session.View.ListRequested += OnList;
         session.View.CloseRequested += OnHide;

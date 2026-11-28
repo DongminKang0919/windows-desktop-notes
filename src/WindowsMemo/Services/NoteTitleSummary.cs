@@ -24,7 +24,7 @@ internal static class NoteTitleSummary
         return record.Title.Length > 0 ? record.Title : FromDocument(document);
     }
     internal static string FromDocument(FlowDocument document) =>
-        FromText(new TextRange(document.ContentStart, document.ContentEnd).Text);
+        FromText(PrivateText.DisplayText(document));
 
     internal static string FromText(string text)
     {
